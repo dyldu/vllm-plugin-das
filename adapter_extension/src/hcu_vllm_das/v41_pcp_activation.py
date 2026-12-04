@@ -15,6 +15,7 @@ from .inverse_rope_policy import selected_mode as inverse_rope_mode
 
 _FLAG = 'VLLM_HCU_DSV41_PCP_ATTENTION'
 _HOST_FLAG = 'VLLM_HCU_DSV41_ENGRAM_HOST'
+_LPLB_FLAG = 'VLLM_HCU_DSV41_STATIC_LPLB'
 _FACTOR = 'VLLM_HCU_DAS_V41_PCP_ATTENTION'
 _ARCH = 'DeepseekV41ForCausalLM'
 _NATIVE = ('vllm.models.deepseek_v41', 'DeepseekV41ForCausalLM')
@@ -58,6 +59,10 @@ def host_enabled():
     return _state['host'] if _state is not None else _flag(_HOST_FLAG, default=False)
 
 
+def static_lplb_enabled():
+    return _state.get('static_lplb', False) if _state is not None else _flag(_LPLB_FLAG, default=False)
+
+
 def _profile_policy():
     from .environment import dsv41_profile_worker_enabled
 
@@ -82,6 +87,8 @@ def _q_rope_policy():
 
 def policy_factor():
     policy = (pcp_enabled(), host_enabled(), True) if fp4_selected() else (pcp_enabled(), host_enabled())
+    if static_lplb_enabled():
+        policy = (*policy, 'static_lplb')
     if pcp_enabled():
         policy = (*policy, _profile_policy())
         mode = inverse_rope_mode()
@@ -160,6 +167,7 @@ def check_health():
                     or _function(ModelRegistry.register_model) is not _state['register']
                     or _flag(_FLAG, default=False) != _state['enabled']
                     or _flag(_HOST_FLAG, default=False) != _state['host']
+                    or _flag(_LPLB_FLAG, default=False) != _state.get('static_lplb', False)
                     or (_state['enabled'] and _profile_policy() != _state['profile_worker'])
                     or fp4_selected() != _state.get('fp4', False)
                     or inverse_rope_mode() != _state.get('inverse_rope_mode', 'stock')
@@ -197,13 +205,14 @@ def activate_extension(context):
             return
         pcp_selected = _flag(_FLAG, default=False)
         host_selected = _flag(_HOST_FLAG, default=False)
+        lplb_selected = _flag(_LPLB_FLAG, default=False)
         from .layer_split_config import register_cli
         layout = register_cli()
         fp4 = fp4_selected()
         rope_mode = inverse_rope_mode()
         if rope_mode == 'hcu' and not pcp_selected:
             _fatal('Selected inverse RoPE requires the PCP model owner')
-        selected = pcp_selected or host_selected or fp4
+        selected = pcp_selected or host_selected or fp4 or lplb_selected
         _publishing = True
         try:
             import inspect
@@ -240,6 +249,7 @@ def activate_extension(context):
                 layout.register_kv_cache_layout('das-hcu-v41-pcp', _cache_builder, _localize_cache)
             envs.environment_variables[_FACTOR] = policy_factor
             _state = dict(enabled=pcp_selected, host=host_selected, fp4=fp4,
+                          static_lplb=lplb_selected,
                           inverse_rope_mode=rope_mode,
                           profile_worker=profile_worker,
                           layer_split_layout=layout,

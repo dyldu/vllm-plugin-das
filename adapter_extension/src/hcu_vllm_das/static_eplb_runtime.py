@@ -13,12 +13,12 @@ checkpoint weight is read, so this module instead
 * fans each logical checkpoint expert out to every physical slot the plan maps
   it to, before quantization reads the loaded parameters;
 * publishes the routing tensors Core's router reads and disables load recording.
-  HY4 retains all loaded replicas for Core's token hash; V41 keeps its existing
-  primary-only dispatch contract.
+  HY4 retains replicas for Core's token hash; legacy V41 maps retain their
+  primary-only policy. Explicit V41 DP8 probability artifacts select replicas
+  through an instance-owned weighted router.
 
-Scope is fail-closed: the owned PCP target model with expert parallel and a
-proposal-complete version-2 map. Anything else raises instead of silently
-routing to the initial placement.
+Legacy maps retain their existing model scope. Weighted V41 artifacts require
+the explicit Channel-FP8 TP1/DP8/EP8/PCP1 target owner and matching source EP.
 """
 from __future__ import annotations
 
@@ -39,8 +39,10 @@ _ROW_ATTR = '_hcu_static_eplb_row'
 _SESSION_ATTR = '_hcu_static_eplb_record_session'
 _INSTALLED_ATTR = '_hcu_static_eplb_routing_installed'
 _LOADERS_BOUND_ATTR = '_hcu_static_eplb_loaders_bound'
+_LPLB_ATTR = '_hcu_static_lplb_artifact'
 _FIELDS = ('expert_map_path', 'expert_map_record_path', 'num_redundant_experts',
-           'static_dispatch_policy', 'record_step_interval', 'record_start_file')
+           'static_dispatch_policy', 'record_step_interval', 'record_start_file',
+           'static_probs_path', 'static_probs_ep_size')
 
 
 class StaticEplbError(ValueError):
@@ -55,6 +57,8 @@ class StaticEplbOptions:
     static_dispatch_policy: str
     record_step_interval: int
     record_start_file: str | None = None
+    static_probs_path: str | None = None
+    static_probs_ep_size: int | None = None
 
     @property
     def recording(self) -> bool:
@@ -85,31 +89,113 @@ def read_options(cfg):
         raise StaticEplbError(f'unknown {_CONFIG_KEY} fields: {", ".join(unknown)}')
     path = _optional_path(payload, 'expert_map_path')
     record_path = _optional_path(payload, 'expert_map_record_path')
+    probs_path = _optional_path(payload, 'static_probs_path')
     start_file = _optional_path(payload, 'record_start_file')
-    if (path is None) == (record_path is None):
+    if sum(value is not None for value in (path, record_path, probs_path)) != 1:
         raise StaticEplbError(
             f'{_CONFIG_KEY} requires exactly one of expert_map_path '
-            '(deploy a placement) or expert_map_record_path (calibrate one)')
+            '(deploy a placement), expert_map_record_path (calibrate one), '
+            'or static_probs_path (weighted static LPLB)')
     if start_file is not None and record_path is None:
         raise StaticEplbError(f'{_CONFIG_KEY}.record_start_file requires calibration mode')
     redundant = payload.get('num_redundant_experts', 0)
     if type(redundant) is not int or redundant < 0:
         raise StaticEplbError(
             f'{_CONFIG_KEY}.num_redundant_experts must be an integer >= 0')
-    policy = payload.get('static_dispatch_policy', 'nearest')
-    if policy not in REPLICA_ORDER_BUILDERS:
+    source_ep = payload.get('static_probs_ep_size')
+    if source_ep is not None and (type(source_ep) is not int or source_ep <= 1):
+        raise StaticEplbError('static_probs_ep_size must be an integer > 1')
+    if source_ep is not None and probs_path is None:
+        raise StaticEplbError('static_probs_ep_size requires static_probs_path')
+    policy = payload.get('static_dispatch_policy', 'weighted' if probs_path else 'nearest')
+    if ((probs_path is not None and policy != 'weighted')
+            or (probs_path is None and policy not in REPLICA_ORDER_BUILDERS)):
         supported = ', '.join(sorted(REPLICA_ORDER_BUILDERS))
         raise StaticEplbError(
-            f'{_CONFIG_KEY}.static_dispatch_policy must be one of {supported}')
+            f'{_CONFIG_KEY}.static_dispatch_policy must be weighted for '
+            f'static_probs_path, otherwise one of {supported}')
     interval = payload.get('record_step_interval', 200)
     if type(interval) is not int or interval < 1:
         raise StaticEplbError(
             f'{_CONFIG_KEY}.record_step_interval must be an integer >= 1')
-    return StaticEplbOptions(path, record_path, redundant, policy, interval, start_file)
+    return StaticEplbOptions(path, record_path, redundant, policy, interval, start_file,
+                             probs_path, source_ep)
 
 
 def enabled(cfg) -> bool:
     return read_options(cfg) is not None
+
+
+def static_lplb_enabled(cfg) -> bool:
+    options = read_options(cfg)
+    return options is not None and options.static_probs_path is not None
+
+
+def _v41_text_config(cfg):
+    model = cfg.model_config
+    return getattr(model, 'hf_text_config', None) or getattr(
+        model.hf_config, 'text_config', model.hf_config)
+
+
+def _validate_lplb_scope(cfg, options):
+    """The explicit DP8 FP8 owner, separate from the existing PCP/HT scope."""
+    from .environment import _flag
+    from .quantization.dsv41_channel_fp8 import HcuDSV41ChannelFP8Config
+    from vllm import envs
+
+    p, hf = cfg.parallel_config, _v41_text_config(cfg)
+    errors = []
+    if not _flag('VLLM_HCU_DSV41_STATIC_LPLB', default=False):
+        errors.append('VLLM_HCU_DSV41_STATIC_LPLB=1 must select the owned model')
+    for name, expected in (('tensor_parallel_size', 1), ('data_parallel_size', 8),
+            ('prefill_context_parallel_size', 1), ('pipeline_parallel_size', 1),
+            ('decode_context_parallel_size', 1)):
+        value = getattr(p, name, None)
+        if type(value) is not int or value != expected:
+            errors.append(f'{name} must be {expected}')
+    if getattr(hf, 'model_type', None) not in ('deepseek_v41', 'deepseek_v41_text'):
+        errors.append('native V4.1 target metadata required')
+    names = ('num_hidden_layers', 'n_routed_experts', 'num_experts_per_tok',
+             'hidden_size', 'moe_intermediate_size')
+    if tuple(getattr(hf, name, None) for name in names) != (40, 384, 6, 5120, 2304):
+        errors.append('target geometry must be 40 layers / 384 experts / topk6 / H5120 / I2304')
+    if not isinstance(cfg.quant_config, HcuDSV41ChannelFP8Config):
+        errors.append('owned Channel-FP8 configuration required')
+    if p.all2all_backend != 'deepep_low_latency' or cfg.kernel_config.moe_backend != 'deep_gemm':
+        errors.append('DeepEP LL and the owned DeepGEMM path required')
+    if (cfg.lora_config is not None or p.enable_dbo
+            or getattr(p, 'enable_fault_tolerance', False)
+            or getattr(cfg.kernel_config, 'monokernel', False)):
+        errors.append('LoRA/DBO/fault tolerance/monokernel are outside static LPLB')
+    if not cfg.use_v2_model_runner:
+        errors.append('V2 model runner required')
+    if getattr(getattr(p, 'eplb_config', None), 'num_redundant_experts', 0) != 0:
+        errors.append('redundancy belongs only in hcu_static_eplb')
+    if envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY:
+        errors.append('routing simulation cannot select real physical replicas')
+    if options.static_probs_ep_size not in (None, 8):
+        errors.append('static probability source EP must match target EP8; recompute first')
+    if (384 + options.num_redundant_experts) % 8:
+        errors.append('physical expert count must divide EP8')
+    spec = cfg.speculative_config
+    if spec is not None and getattr(spec, 'method', None) != 'dspark':
+        errors.append('only the native DSpark drafter is admitted')
+    if errors:
+        raise StaticEplbError('HCU static LPLB: ' + '; '.join(errors))
+    return True
+
+
+def load_lplb_artifact(cfg):
+    """Validate the CPU artifact before allocating target expert parameters."""
+    options = read_options(cfg)
+    if options is None or options.static_probs_path is None:
+        raise StaticEplbError('static LPLB requires static_probs_path')
+    from .static_lplb_artifact import load_static_lplb_artifact
+    return load_static_lplb_artifact(
+        options.static_probs_path,
+        expected_shape=(40, 384 + options.num_redundant_experts),
+        num_logical_experts=384, ep_size=8,
+        model_name=cfg.model_config.model, source_ep_size=options.static_probs_ep_size)
 
 
 def validate_config(cfg) -> bool:
@@ -134,7 +220,8 @@ def validate_config(cfg) -> bool:
     # can distribute checkpoint weights to the mapped physical slots.
     if not options.recording and getattr(p, 'enable_ep_weight_filter', False):
         errors.append('static EPLB deployment cannot use --enable-ep-weight-filter')
-    if p.all2all_backend != 'deepep_high_throughput':
+    weighted = options.static_probs_path is not None
+    if not weighted and p.all2all_backend != 'deepep_high_throughput':
         errors.append('static EPLB is validated only with deepep_high_throughput')
     # MegaMoE consumes Core's physical expert IDs; keep other model families
     # and quantization formats on their existing DeepGEMM admission.
@@ -154,8 +241,8 @@ def validate_config(cfg) -> bool:
         errors.append('calibration with SWA bounded replay requires VLLM_MOE_SKIP_PADDING=1')
     # EP width is the flattened TP/PCP width; reject an unusable redundancy here
     # rather than at the first proposal, which would kill one rank mid-run.
-    ep_size = p.prefill_context_parallel_size * p.tensor_parallel_size
-    hf = cfg.model_config.hf_config
+    ep_size = 8 if weighted else p.prefill_context_parallel_size * p.tensor_parallel_size
+    hf = _v41_text_config(cfg) if weighted else cfg.model_config.hf_config
     if is_hy4_static(cfg):
         from .hy4_static_scope import text_config
 
@@ -168,6 +255,8 @@ def validate_config(cfg) -> bool:
             'divide evenly')
     if errors:
         raise StaticEplbError('HCU static EPLB: ' + '; '.join(errors))
+    if weighted:
+        return _validate_lplb_scope(cfg, options)
     if is_hy4_static(cfg):
         from .hy4_static_scope import validate_scope
         from hcu_adapter.bridges.vllm import require_extension_healthy
@@ -191,8 +280,12 @@ def _backbone_layer(cfg, prefix: str) -> bool:
     """True for target backbone MoE layers; DSpark draft layers keep native EP."""
     if is_hy4_static(cfg):
         return owns_hy4_layer(cfg, prefix)
+    if static_lplb_enabled(cfg):
+        from .dspark_agrs import is_owned_draft
+        if is_owned_draft(cfg):
+            return False
     from vllm.model_executor.models.utils import extract_layer_index
-    return extract_layer_index(prefix) < cfg.model_config.hf_config.num_hidden_layers
+    return extract_layer_index(prefix) < _v41_text_config(cfg).num_hidden_layers
 
 
 def _deployed_redundancy(options) -> int:
@@ -369,14 +462,26 @@ def bind_placement(model, cfg, *, bind_weight_loaders=True):
     if is_hy4_static(cfg):
         from .hy4_static_plan import load_hy4_plan
         load_plan = load_hy4_plan
-    plan = bound if bound is not None else load_plan(
-        options.expert_map_path,
-        model_key=resolve_model_key(moe_model),
-        expected_model_name=cfg.model_config.model,
-        expected_shape=(len(layers), moe_model.num_physical_experts),
-        num_logical_experts=moe_model.num_logical_experts,
-        num_redundant_experts=moe_model.num_redundant_experts,
-    )
+    if options.static_probs_path is not None:
+        artifact = getattr(moe_model, _LPLB_ATTR, None)
+        if artifact is None:
+            artifact = load_lplb_artifact(cfg)
+        if (len(layers), moe_model.num_physical_experts,
+                moe_model.num_logical_experts) != (artifact.num_layers,
+                artifact.num_physical_experts, artifact.num_logical_experts):
+            raise StaticEplbError('static LPLB artifact disagrees with constructed physical capacity')
+        plan = bound or artifact.to_static_eplb_plan(
+            resolve_model_key(moe_model), cfg.model_config.model)
+        setattr(moe_model, _LPLB_ATTR, artifact)
+    else:
+        plan = bound if bound is not None else load_plan(
+            options.expert_map_path,
+            model_key=resolve_model_key(moe_model),
+            expected_model_name=cfg.model_config.model,
+            expected_shape=(len(layers), moe_model.num_physical_experts),
+            num_logical_experts=moe_model.num_logical_experts,
+            num_redundant_experts=moe_model.num_redundant_experts,
+        )
 
     targets = []
     for layer in layers:
@@ -524,6 +629,27 @@ def install_routing(model, cfg):
         if row != plan.layer_map(index):
             raise StaticEplbError('static EPLB consumer row changed after binding')
 
+    if options.static_probs_path is not None:
+        from .static_lplb_router import install_weighted_routing
+        artifact = getattr(moe_model, _LPLB_ATTR, None)
+        if artifact is None:
+            raise StaticEplbError('static LPLB routing requires the bound artifact')
+        device = _real_device(moe_model)
+        replicas = artifact.replica_map.to(device=device).contiguous()
+        cdf = artifact.cdf.to(device=device).contiguous()
+        counts = (replicas >= 0).sum(dim=-1).to(torch.long)
+        group = get_ep_group()
+        if group.world_size != 8:
+            raise StaticEplbError('static LPLB runtime group must be EP8')
+        _publish(moe_model, cfg, logical_to_physical=replicas,
+                 replica_count=counts, num_physical=plan.num_physical_experts,
+                 record=False)
+        for index, layer in enumerate(moe_model.moe_mlp_layers):
+            install_weighted_routing(layer.experts.router, replicas[index], cdf[index],
+                                     ep_rank=group.rank_in_group, layer_index=index)
+        setattr(moe_model, _INSTALLED_ATTR, True)
+        return plan
+
     device = _real_device(moe_model)
     num_layers = len(plan.physical_to_logical_map)
     num_logical = plan.num_logical_experts
@@ -578,10 +704,12 @@ __all__ = [
     'bind_placement',
     'enabled',
     'install_routing',
+    'load_lplb_artifact',
     'moe_eplb_kwargs',
     'publish_physical_metadata',
     'read_options',
     'record_session',
     'resolve_model_key',
+    'static_lplb_enabled',
     'validate_config',
 ]
