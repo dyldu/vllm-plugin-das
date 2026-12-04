@@ -257,6 +257,18 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
     def __init__(self, *, vllm_config, prefix=''):
         self._hcu_pcp_config = vllm_config
         self._hcu_static_eplb_config = None
+        if static_eplb.static_lplb_enabled(vllm_config):
+            from .v41_static_lplb import initialize_static_lplb
+
+            self._hcu_static_eplb_config = vllm_config
+            initialize_static_lplb(self, vllm_config=vllm_config, prefix=prefix)
+            return
+        from ..v41_pcp_activation import static_lplb_enabled
+        if static_lplb_enabled():
+            raise static_eplb.StaticEplbError(
+                'static LPLB requires VLLM_EXPERIMENTAL_LPLB_STATIC_PROBS '
+                '(legacy VLLM_HCU_DSV41_STATIC_LPLB=1 requires '
+                'hcu_static_eplb.static_probs_path)')
         uses_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         if uses_pcp:
             from ..dsv41.kv_gather import install as install_kv_gather, install_compressed_prefill_gather
@@ -397,7 +409,10 @@ class HcuV41Fp4DecoderLayer(native.DeepseekV4DecoderLayer):
     def __init__(self, *args, **kwargs):
         cfg = args[0] if args else kwargs['vllm_config']
         use_pcp = validate_config(cfg)
-        if use_pcp:
+        if static_eplb.static_lplb_enabled(cfg):
+            from .v41_static_lplb import fp4_decoder_init
+            init = fp4_decoder_init(cfg)
+        elif use_pcp:
             init = _FP4_PCP_DECODER_INIT
         else:
             init = _FP4_HOST_DECODER_INIT if use_host_target(cfg) else _FP4_DECODER_INIT

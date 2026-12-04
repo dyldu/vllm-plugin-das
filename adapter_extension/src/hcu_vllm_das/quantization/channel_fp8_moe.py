@@ -43,13 +43,36 @@ class HcuDSV41ChannelFP8MoEMethod(CompressedTensorsW8A8Fp8MoEMethod):
         from vllm.config import get_current_vllm_config
 
         self._config = get_current_vllm_config()
+        from .. import static_eplb_runtime as static
+
+        self._static_lplb = static.static_lplb_enabled(self._config) and static._backbone_layer(
+            self._config, layer_name or '')
+        if self._static_lplb:
+            static.validate_config(self._config)
+            options = static.read_options(self._config)
+            parallel = moe.moe_parallel_config
+            if (moe.num_logical_experts != 384
+                    or moe.num_experts != 384 + options.num_redundant_experts
+                    or moe.num_local_experts * 8 != moe.num_experts
+                    or (parallel.tp_size, parallel.dp_size, parallel.pcp_size,
+                        parallel.ep_size) != (1, 8, 1, 8)
+                    or not parallel.use_deepep_ll_kernels
+                    or parallel.use_deepep_ht_kernels):
+                raise ValueError('Channel-FP8 static LPLB physical capacity/group mismatch')
+        elif moe.num_experts != moe.num_logical_experts:
+            raise ValueError('Channel-FP8 redundant experts require the owned static LPLB placement')
         self._backend_mode = runtime.select_channel_backend(moe.moe_parallel_config, requested=moe.moe_backend)
         self.experts_cls = runtime.ChannelFP8MaskedExperts if self._backend_mode == "ll" else runtime.ChannelFP8ContiguousExperts
         self._packed = None
 
     @property
     def supports_eplb(self):
-        return False
+        # Static loading finishes before conversion; online moves of packed
+        # storage remain unsupported and globally disabled.
+        if not getattr(self, '_static_lplb', False):
+            return False
+        from ..static_eplb_runtime import validate_config
+        return validate_config(self._config)
 
     def get_fused_moe_quant_config(self, layer):
         if getattr(layer, "swiglu_alpha", None) is not None or getattr(layer, "swiglu_beta", None) is not None:
