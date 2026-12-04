@@ -89,43 +89,147 @@ decoder class, attention provider and post-construction bindings. The static
 factory changes only its routed expert placement. Native indexer configurations
 continue through the native decoder path.
 
-## Validation and remaining work
+## Validation results and limits
 
-CPU artifact tests cover safe `weights_only=True` CPU loading, exact dimensions
-and expert coverage, nonuniform replica CDFs, boundary selection, zero-mass
-fallback, padding, logical route/weight preservation, immutable snapshots,
-mass-sensitive hashes, invalid data and EP16-to-EP8 rejection. Two additional
-SciPy tests check re-solving under changed rank boundaries and all-zero history.
-The reproducible CPU run record is at
-`/public2/home/duyunlong/run/fp8_lplb_20261204/artifact_cpu/record.json`; its
-`run_checks.py` saves exact commands, environments and separate logs. These
-checks hide all GPUs and do not execute a model.
+The final runtime/static regression CPU suite passed 95 tests, including the
+existing FP4 decoder composition. Artifact tests cover dimensions, expert
+coverage, immutable snapshots, mass-sensitive hashes, nonuniform replica CDFs,
+zero-mass fallback, padding, logical route/weight preservation and invalid data.
+Offline SciPy tests cover EP16-to-EP8 re-solving and all-zero history. The
+pre-existing FP8 source numerical replay passed 9/9 with explicit transport and
+GEMM doubles. These test sets overlap and must not be summed.
 
-The user's referenced `/home/lplb_decode_ep16_r32.pt` was not found in the bounded
-local/nmz10 host checks or at that exact path in the four existing nmz10 SGLang
-containers. Its actual location and contents remain pending. The examples above
-use placeholder paths. Full-model loading, output correctness and quality,
-64K-input/1K-output timing, the historical approximately 73 ms step, dispatch
-latency, TPOT and output throughput have not been established by these CPU
-checks. Device kernel and graph replay validation are recorded separately.
-
-Device qualification on nmz107 with the v0.33.0/DTK2610 image also passed:
+Device qualification on nmz107 with the v0.33.0/DTK2610 image passed:
 
 - 15 router tests, including unequal shares, padding, 33 replicas, changed
-  inputs and random-state advancement under graph replay.
-- An eight-rank FP8 dispatch / masked GEMM / SiLU / combine probe at 416
-  physical experts and 52 local experts passed all nine balanced, random and
-  hotspot cases with local token counts 7, 42 and 48, including changed-state
-  eager/graph comparisons.
-- A separate eight-rank integration probe used the production weighted mapper,
-  Channel-FP8 prepare and Core finalize. Across the same three token counts and
-  three replay states, physical-to-logical identity, all-rank receive counts,
-  received FP8 values and known logical combine outputs matched exactly.
+  inputs and RNG advancement during graph replay.
+- All nine eight-rank FP8 dispatch / masked GEMM / SiLU / combine cases at 416
+  physical experts, 52 local experts and local token counts 7, 42 and 48, with
+  balanced, random and hotspot routes and changed-state eager/graph comparisons.
+- A separate eight-rank production weighted mapper → Channel-FP8 prepare → Core
+  finalize probe. Physical-to-logical identity, receive counts, FP8 values and
+  known logical combine outputs matched exactly for three token counts and
+  three changed-state graph replays.
 
-These probes use synthetic layouts and values. They validate the device ABI
-and routing integration, and do not establish full-model accuracy or speed.
-Their records are under
+These synthetic operator records are under
 `run/dsv4.1/033/fp8_lplb_20261204/{router_gpu_initial.log,abi52_synthetic_attempt2,weighted_ll_probe_initial}`.
-The final runtime/static regression CPU suite passed 95 tests; the pre-existing
-FP8 numerical replay passed 9/9. Test sets in the individual logs overlap and
-must not be added into a single count.
+They qualify the routing/device integration; full-model evidence follows.
+
+Full-model qualification used the ordinary
+`/models-qua/DeepSeek-V4.1-Flash-1017-Channel-FP8-w8a8` checkpoint on nmz10 with
+eight 144 GiB devices. Baseline plugin commit `1c2cacd9672102c867465d93eb94d5535b5ad520`
+and candidate production commit `2778cdafd14062a7536edb11a1d0c56fc82ab999` share
+adapter commit `0b841bbfa6c948c99ab4879686fb3bd7b2475899` and the same installed
+runtime: vLLM 0.33.0/DTK2610, PyTorch 2.13.0, DeepEP 1.1.1 (`70d2b2`) and
+DeepGEMM 2.1.0 (`5a7dc6`). The v0.33.0 image and package identities are frozen in
+`runtime_identity.json`; no vendor dependency was replaced for this comparison.
+
+Both arms use TP1/DP8/EP8, DeepEP low latency, DeepGEMM, the V2 runner,
+`FULL_AND_PIECEWISE`, DSpark with 5 speculative tokens and the established
+MXFP4 indexer. Shared settings are GPU memory utilization 0.85, block size 64,
+max sequences 32, max batched tokens 256 and graph capture sizes
+`1,4,8,16,32,40,48,64`. No explicit maximum model length is passed; the service
+reports its default 1,048,576 tokens. Neither server passes `--seed`, so its
+default seed is 0. The EvalScope client seed 42 below is a separate setting.
+
+A new EP8 artifact was built from actual target-decode logical expert counts
+on all eight ranks and all 40 MoE layers. The held-out calibration completed
+64/64 requests at 65,536 input / 1,024 output / concurrency 56, with input seed
+1729; formal performance uses seed 0. Collection used DecodeBenchConnector and
+synthetic acceptance `[0.6,0.6,0.6,0.6,0.6]`, with decoder replay disabled only
+for the calibration recorder. Formal timing restarts without the recorder and
+uses the normal graph configuration. The generated placement has 384 logical
+experts, 416 physical slots, 32 redundant slots and 52 local experts per rank.
+Its conditional replica table has shape `[40,384,10]`.
+
+Artifact: `artifacts/lplb_decode_ep8_r32_seed1729.pt`, SHA-256
+`07ccdd647663add7e889b316965c53dd8e71ff9ec38a08976bec9d2c27c7f10c`.
+`actual_calibration_summary.json` preserves all-rank count provenance, importer
+validation and theoretical mass balance. This is a newly calibrated artifact;
+the user's referenced `/home/lplb_decode_ep16_r32.pt` remains unavailable and
+its particular placement/distribution has not been evaluated. The LP mass
+balance summary is not a device-time measurement.
+
+HumanEval164 used the complete frozen official task set, real prefill and real
+DSpark, temperature 0, EvalScope seed 42 and the fixed ≥156/164 acceptance gate.
+DecodeBenchConnector and synthetic acceptance are absent from these accuracy
+servers. Both generated answer sets match all 164 prompt hashes and have zero
+request errors, truncations or invalid completions.
+
+| Frozen generated answers | Original EvalScope review | Full CPU rejudge |
+| --- | ---: | ---: |
+| Baseline | 159/164 | 159/164 (96.95%) |
+| Candidate | 143/164, including 15 checker timeouts | 158/164 (96.34%) |
+
+The candidate's initial checker timeouts included 12 answers that were
+byte-identical to baseline answers originally judged correct. To investigate,
+both entire frozen answer sets were rejudged once, without new model requests,
+using the same installed `humaneval/utils.py::check_correctness`, identical
+answer extraction, and the original 4-second per-problem limit. Concurrency
+was controlled and CPU threads limited to one. A recorded safe handoff changed
+the scheduling from serial to four concurrent checkers after baseline's first
+76 cases; completed verdicts, including failures, were retained and never
+rerun. Both final records contain exactly one result for every task. Original
+outputs, reviews, timeouts and 143/164 summary remain unchanged. Rejudging has
+zero timeouts on either side and retains the real candidate assertion failure
+on `HumanEval/93`: one baseline pass is lost and no task is gained. Both full
+answer sets satisfy the ≥156 gate under this controlled full-set rejudge.
+
+The baseline evaluator's final report print raised a duplicate `directory`
+keyword error after saving its complete accepted summary. The independent
+`baseline_accuracy_finalization.json` rechecks that result against the original
+prediction/review files. Candidate used `accuracy_v2.py`, whose sole change is
+that print statement; an AST comparison, report regression and script hashes
+are recorded in `accuracy_v2_cpu_checks.json`. The original frozen evaluator
+and benchmark clients remain unchanged.
+
+Accuracy records are under
+`run/dsv4.1/033/fp8_lplb_validation_20261204/runs/{baseline,candidate}/accuracy/repeat01_attempt01`;
+the independent all-task checker records, original answer/code/source hashes,
+executor environment, scheduling boundary and process-exit check are in
+`accuracy_cpu_rejudge/{environment.json,environment_continuation.json,scheduling_handoff.json,baseline_all164.jsonl,candidate_all164.jsonl,summary.json,completion.json}`.
+
+The full actual checkpoint was not compared replica by replica or layer by
+layer at the logit level. The extra HumanEval failure is a measured quality
+difference whose generation cause remains unresolved; the synthetic operator
+checks and passing quality threshold do not prove full-model bitwise equality.
+
+The fixed 65,536-input / 1,024-output / concurrency-56 comparison completed
+exactly three unprofiled trials and three profiles per arm. Unprofiled TPOT uses
+all 192 requests per arm; throughput is the median of three trials. Profiles
+use complete common windows on all eight ranks, with no outlier removal.
+The wall-step boundary is VERIFY start to the next VERIFY start, including
+sampling, state updates and DSpark.
+
+| Metric | Baseline | Static LPLB | Change |
+| --- | ---: | ---: | ---: |
+| Wall step | 73.0963 ms | 71.7081 ms | -1.90% |
+| Slowest-rank median step | 73.1066 ms | 71.7194 ms | -1.90% |
+| TPOT P50 | 17.9744 ms | 17.7330 ms | -1.34% |
+| TPOT P95 | 19.2495 ms | 18.8937 ms | -1.85% |
+| Output throughput | 1883.01 tok/s | 1893.55 tok/s | +0.56% |
+| DeepEP dispatch activity | 4.8110 ms | 4.2290 ms | -12.10% |
+| DeepEP combine activity | 7.7654 ms | 6.1923 ms | -20.26% |
+| Target masked FP8 GEMM activity | 22.2094 ms | 22.3669 ms | +0.71% |
+
+All planned requests completed successfully. The frozen +2% TPOT P50/P95 SLA
+passed. The 15% wall-step target **failed** for both the median and slowest-rank
+statistics; their limits were 62.1319 and 62.1406 ms. Measured candidate step
+trials were 71.7910, 71.7081 and 71.6894 ms.
+
+Timing uses isolated DecodeBenchConnector with synthetic acceptance
+`[0.6,0.6,0.6,0.6,0.6]`; it is separate from real-prefill HumanEval and does not
+measure end-to-end prefill latency. The largest activity decrease is combine,
+followed by dispatch. Expert GEMM activity increased slightly; projection and
+attention activity were essentially unchanged. LPLB adds about 0.2472 ms of
+mapping and 0.3329 ms of random-number-generation activity per step. These are
+kernel activity statistics across streams, not additive wall-step savings or
+a proof of network-only latency reduction. Balancing expert replicas can
+change combine sender load and result-arrival waits; this run has not isolated
+pure transfer time from waiting.
+
+Performance and provenance records are
+`run/dsv4.1/033/fp8_lplb_validation_20261204/{baseline_performance_summary.json,candidate_performance_summary.json,candidate_step_comparison.json,candidate_operator_comparison.json,kernel_activity_breakdown.json,frozen_harness_finalcheck.json}`.
+Both source trees were clean throughout the frozen measurements. Adapter and
+Core production code were not changed. Any subsequent commit updates only this
+validation document; the evaluated production commit remains `2778cdaf`.
