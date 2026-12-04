@@ -25,6 +25,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 import inspect
+import logging
+import os
 from types import MethodType
 
 import torch
@@ -32,6 +34,7 @@ import torch
 from .static_eplb import StaticEplbPlan, load_static_eplb_plan
 from .static_eplb_dispatch import REPLICA_ORDER_BUILDERS
 from .hy4_static_scope import applies as is_hy4_static, owns_layer as owns_hy4_layer
+from .static_lplb_config import STATIC_PROBS_ENV, static_probs_path
 
 _CONFIG_KEY = 'hcu_static_eplb'
 _PLAN_ATTR = '_hcu_static_eplb_plan'
@@ -40,6 +43,7 @@ _SESSION_ATTR = '_hcu_static_eplb_record_session'
 _INSTALLED_ATTR = '_hcu_static_eplb_routing_installed'
 _LOADERS_BOUND_ATTR = '_hcu_static_eplb_loaders_bound'
 _LPLB_ATTR = '_hcu_static_lplb_artifact'
+_ENV_IMPORT_ATTR = '_hcu_static_lplb_env_import'
 _FIELDS = ('expert_map_path', 'expert_map_record_path', 'num_redundant_experts',
            'static_dispatch_policy', 'record_step_interval', 'record_start_file',
            'static_probs_path', 'static_probs_ep_size')
@@ -75,11 +79,46 @@ def _optional_path(payload, name):
 
 
 def read_options(cfg):
-    """Parse the owned ``additional_config`` sidecar, or return None."""
+    """Resolve the static-probability environment entry or legacy sidecar."""
     additional = getattr(cfg, 'additional_config', None)
-    if not isinstance(additional, Mapping):
-        return None
-    payload = additional.get(_CONFIG_KEY)
+    payload = additional.get(_CONFIG_KEY) if isinstance(additional, Mapping) else None
+    env_path = static_probs_path()
+    cached = getattr(cfg, _ENV_IMPORT_ATTR, None)
+    if env_path is not None or cached is not None:
+        # The process environment also reaches the native DSpark draft. Its
+        # private construction config must never acquire target expert slots,
+        # including when it inherits a target's already-cached CPU artifact.
+        if isinstance(additional, Mapping):
+            draft = additional.get('_hcu_dsv41_dspark_agrs')
+            if ((isinstance(draft, Mapping)
+                    and draft.get('owner') == 'hcu_dsv41_dspark_agrs_v1')
+                    or '_hcu_dsv41_pcp_dspark_draft' in additional):
+                return None
+        if env_path is None:
+            raise StaticEplbError('static LPLB environment path changed; restart process')
+    if env_path is not None:
+        if payload is not None and not isinstance(payload, Mapping):
+            raise StaticEplbError(f'{_CONFIG_KEY} must be a JSON object')
+        payload = dict(payload or {})
+        if any(payload.get(key) is not None for key in
+               ('expert_map_path', 'expert_map_record_path')):
+            raise StaticEplbError(
+                f'{STATIC_PROBS_ENV} cannot be combined with a legacy placement or calibration')
+        explicit_path = _optional_path(payload, 'static_probs_path')
+        if (explicit_path is not None
+                and os.path.abspath(os.path.expanduser(explicit_path)) != env_path):
+            raise StaticEplbError('static LPLB environment and JSON paths disagree')
+        source_ep = payload.get('static_probs_ep_size')
+        if source_ep is not None and (type(source_ep) is not int or source_ep <= 1):
+            raise StaticEplbError('static_probs_ep_size must be an integer > 1')
+        artifact = _environment_artifact(cfg, env_path, source_ep)
+        redundant = artifact.num_physical_experts - artifact.num_logical_experts
+        if ('num_redundant_experts' in payload
+                and (type(payload['num_redundant_experts']) is not int
+                     or payload['num_redundant_experts'] != redundant)):
+            raise StaticEplbError('static LPLB redundancy must match the probability file')
+        payload['static_probs_path'] = env_path
+        payload['num_redundant_experts'] = redundant
     if payload is None:
         return None
     if not isinstance(payload, Mapping):
@@ -122,6 +161,28 @@ def read_options(cfg):
                              probs_path, source_ep)
 
 
+def _environment_artifact(cfg, path, source_ep):
+    """Retain one validated CPU snapshot for sizing, loading and routing."""
+    from .static_lplb_artifact import load_static_lplb_artifact
+
+    key = (path, cfg.model_config.model, source_ep)
+    cached = getattr(cfg, _ENV_IMPORT_ATTR, None)
+    if cached is not None:
+        if cached[0] != key:
+            raise StaticEplbError('static LPLB startup configuration changed; restart process')
+        return cached[1]
+    artifact = load_static_lplb_artifact(
+        path, expected_shape=(40, None), num_logical_experts=384, ep_size=8,
+        model_name=cfg.model_config.model, source_ep_size=source_ep)
+    setattr(cfg, _ENV_IMPORT_ATTR, (key, artifact))
+    logging.getLogger(__name__).info(
+        'Static LPLB from %s: EP%d, %d logical / %d physical experts, %d redundant',
+        artifact.source_path, artifact.ep_size, artifact.num_logical_experts,
+        artifact.num_physical_experts,
+        artifact.num_physical_experts - artifact.num_logical_experts)
+    return artifact
+
+
 def enabled(cfg) -> bool:
     return read_options(cfg) is not None
 
@@ -145,8 +206,10 @@ def _validate_lplb_scope(cfg, options):
 
     p, hf = cfg.parallel_config, _v41_text_config(cfg)
     errors = []
-    if not _flag('VLLM_HCU_DSV41_STATIC_LPLB', default=False):
-        errors.append('VLLM_HCU_DSV41_STATIC_LPLB=1 must select the owned model')
+    if (static_probs_path() is None
+            and not _flag('VLLM_HCU_DSV41_STATIC_LPLB', default=False)):
+        errors.append(f'{STATIC_PROBS_ENV} must select the owned model '
+                      '(legacy JSON requires VLLM_HCU_DSV41_STATIC_LPLB=1)')
     for name, expected in (('tensor_parallel_size', 1), ('data_parallel_size', 8),
             ('prefill_context_parallel_size', 1), ('pipeline_parallel_size', 1),
             ('decode_context_parallel_size', 1)):
@@ -190,6 +253,9 @@ def load_lplb_artifact(cfg):
     options = read_options(cfg)
     if options is None or options.static_probs_path is None:
         raise StaticEplbError('static LPLB requires static_probs_path')
+    if static_probs_path() is not None:
+        return _environment_artifact(cfg, options.static_probs_path,
+                                     options.static_probs_ep_size)
     from .static_lplb_artifact import load_static_lplb_artifact
     return load_static_lplb_artifact(
         options.static_probs_path,

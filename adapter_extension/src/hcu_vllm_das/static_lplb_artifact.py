@@ -153,13 +153,17 @@ class StaticLplbArtifact:
 def load_static_lplb_artifact(
     path: str | Path,
     *,
-    expected_shape: tuple[int, int],
+    expected_shape: tuple[int, int | None],
     num_logical_experts: int,
     ep_size: int,
     model_name: str | None = None,
     source_ep_size: int | None = None,
 ) -> StaticLplbArtifact:
     """Load the exact fixed placement and compact per-logical replica CDF.
+
+    ``expected_shape=(layers, None)`` infers the physical expert count from
+    the same safely loaded placement. All remaining validation is identical
+    to an explicit physical dimension, and no second file read is required.
 
     Old SGLang PT files omit the solver topology. Their adjacent JSON sidecar
     supplies ``ep_size``; without it the caller must declare source_ep_size.
@@ -168,16 +172,42 @@ def load_static_lplb_artifact(
     if (
         not isinstance(expected_shape, tuple)
         or len(expected_shape) != 2
-        or any(type(value) is not int or value <= 0 for value in expected_shape)
+        or type(expected_shape[0]) is not int
+        or expected_shape[0] <= 0
+        or (expected_shape[1] is not None
+            and (type(expected_shape[1]) is not int or expected_shape[1] <= 0))
     ):
-        raise ValueError("Static LPLB expected_shape must be two positive integers")
+        raise ValueError(
+            "Static LPLB expected_shape must contain positive layers and "
+            "positive physical experts or None"
+        )
     logical = _positive_integer(num_logical_experts, "num_logical_experts")
     ep_size = _positive_integer(ep_size, "ep_size")
-    if expected_shape[1] < logical or expected_shape[1] % ep_size:
+    physical = expected_shape[1]
+    if physical is not None and (physical < logical or physical % ep_size):
         raise ValueError("Static LPLB physical experts must cover experts and divide EP")
     canonical, raw, payload, sidecar = _read_payload(path)
+    mapping = payload.get("physical_to_logical_map")
+    if physical is None:
+        if (
+            not isinstance(mapping, torch.Tensor)
+            or mapping.ndim != 2
+            or mapping.shape[0] != expected_shape[0]
+            or mapping.dtype not in (torch.int32, torch.int64)
+            or mapping.layout != torch.strided
+        ):
+            raise ValueError(
+                "Static LPLB physical_to_logical_map must be an integer "
+                "[layers, physical] tensor of expected shape"
+            )
+        physical = mapping.shape[1]
+        if physical < logical or physical % ep_size:
+            raise ValueError(
+                "Static LPLB physical experts must cover experts and divide EP"
+            )
+        expected_shape = (expected_shape[0], physical)
     source_ep = _source_ep(payload, sidecar, source_ep_size)
-    if expected_shape[1] % source_ep:
+    if physical % source_ep:
         raise ValueError("Static LPLB physical experts must divide source EP")
     if source_ep != ep_size:
         raise ValueError(
@@ -185,7 +215,6 @@ def load_static_lplb_artifact(
             "explicit offline LP recomputation is required"
         )
     declared_model = _model_name(payload, sidecar, model_name)
-    mapping = payload.get("physical_to_logical_map")
     mass = payload.get("physical_mass")
     if (
         not isinstance(mapping, torch.Tensor)

@@ -129,6 +129,52 @@ def test_safe_cpu_load_and_immutable_tensor_properties(tmp_path, monkeypatch):
         artifact.to_static_eplb_plan("Owner", "another-model")
 
 
+def test_inferred_416_experts_matches_explicit_shape_with_one_safe_load(tmp_path, monkeypatch):
+    mapping = torch.cat((torch.arange(384), torch.arange(32))).repeat(40, 1)
+    mass = torch.arange(1, 417, dtype=torch.float32).repeat(40, 1)
+    mass[0, 0] = mass[0, 384] = 0  # Preserve zero-mass logical fallback too.
+    path = _save(tmp_path, dict(ep_size=8, model_name="model",
+        physical_to_logical_map=mapping, physical_mass=mass))
+    calls = []
+    original = torch.load
+
+    def safe_load(*args, **kwargs):
+        calls.append(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "load", safe_load)
+    inferred = _load(path, expected_shape=(40, None), num_logical_experts=384,
+                     ep_size=8, model_name="model")
+    assert calls == [{"map_location": "cpu", "weights_only": True}]
+    explicit = _load(path, expected_shape=(40, 416), num_logical_experts=384,
+                     ep_size=8, model_name="model")
+    assert len(calls) == 2
+    assert inferred.num_layers == 40 and inferred.num_physical_experts == 416
+    assert inferred.fingerprint() == explicit.fingerprint()
+    assert torch.equal(inferred.physical_to_logical_map, explicit.physical_to_logical_map)
+    assert torch.equal(inferred.physical_mass, explicit.physical_mass)
+    assert torch.equal(inferred.replica_map, explicit.replica_map)
+    assert torch.equal(inferred.cdf, explicit.cdf)
+    assert inferred.cdf[0, 0].tolist() == [0.5, 1.0]
+    assert inferred.to_static_eplb_plan("Owner", "model").num_redundant_experts == 32
+
+
+@pytest.mark.parametrize("layers,physical", [(39, 416), (40, 376), (40, 415), (40, 0)])
+def test_inferred_shape_rejects_wrong_layers_or_invalid_physical_capacity(tmp_path, layers, physical):
+    mapping = (torch.arange(physical) % 384).repeat(layers, 1)
+    path = _save(tmp_path, dict(ep_size=8,
+        physical_to_logical_map=mapping, physical_mass=torch.ones((layers, physical))))
+    with pytest.raises(ValueError):
+        _load(path, expected_shape=(40, None), num_logical_experts=384, ep_size=8)
+
+
+@pytest.mark.parametrize("shape", [(0, None), (-1, None), (True, None),
+    (None, None), (40, False), (40, 0), (40, -1), (40, 416, 1)])
+def test_expected_shape_only_allows_inference_for_the_physical_dimension(tmp_path, shape):
+    with pytest.raises(ValueError, match="expected_shape"):
+        _load(_save(tmp_path), expected_shape=shape)
+
+
 def test_bound_snapshot_ignores_file_replacement_and_hash_includes_mass(tmp_path):
     path = _save(tmp_path)
     snapshot = _load(path)
@@ -147,6 +193,7 @@ def test_bound_snapshot_ignores_file_replacement_and_hash_includes_mass(tmp_path
     assert replacement.cdf[0, 0, 0].item() == 0.75
 
 
+@pytest.mark.parametrize("expected_shape", [(1, 4), (1, None)])
 @pytest.mark.parametrize("field,value,match", [
     ("physical_to_logical_map", [[0, 1, 0, 2]], "integer"),
     ("physical_to_logical_map", torch.tensor([[0.0, 1.0, 0.0, 2.0]]), "integer"),
@@ -167,11 +214,11 @@ def test_bound_snapshot_ignores_file_replacement_and_hash_includes_mass(tmp_path
     ("ep_size", 0, "positive integer"),
     ("model_name", "wrong-model", "model_name mismatch"),
 ])
-def test_rejects_invalid_metadata(tmp_path, field, value, match):
+def test_rejects_invalid_metadata(tmp_path, field, value, match, expected_shape):
     payload = _payload()
     payload[field] = value
     with pytest.raises(ValueError, match=match):
-        _load(_save(tmp_path, payload), model_name="model")
+        _load(_save(tmp_path, payload), model_name="model", expected_shape=expected_shape)
 
 
 @pytest.mark.parametrize("missing", ["physical_to_logical_map", "physical_mass"])
@@ -196,14 +243,15 @@ def test_legacy_sglang_topology_must_be_declared_and_consistent(tmp_path):
         _load(path)
 
 
-def test_ep16_mass_cannot_silently_be_reused_for_ep8(tmp_path):
+@pytest.mark.parametrize("expected_shape", [(1, 16), (1, None)])
+def test_ep16_mass_cannot_silently_be_reused_for_ep8(tmp_path, expected_shape):
     path = _save(tmp_path, {
         "ep_size": 16,
         "physical_to_logical_map": torch.arange(8).repeat(2).reshape(1, 16),
         "physical_mass": torch.ones((1, 16)) / 16,
     })
     with pytest.raises(ValueError, match="EP16.*EP8.*recomputation"):
-        _load(path, expected_shape=(1, 16), num_logical_experts=8, ep_size=8)
+        _load(path, expected_shape=expected_shape, num_logical_experts=8, ep_size=8)
 
 
 def test_offline_recompute_changes_rank_partition_without_changing_logical_demand(tmp_path):

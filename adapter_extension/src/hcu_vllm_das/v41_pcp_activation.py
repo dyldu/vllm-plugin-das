@@ -10,6 +10,7 @@ from hcu_adapter.extensions import ExtensionCommitError, ExtensionSpec
 from .adapter_api import adapter_module as _adapter_module
 from .dsv41_activation import _require_release
 from .environment import _flag
+from .static_lplb_config import static_probs_path
 fp4_selected = _adapter_module('fp4_indexer').selected
 from .inverse_rope_policy import selected_mode as inverse_rope_mode
 
@@ -60,7 +61,8 @@ def host_enabled():
 
 
 def static_lplb_enabled():
-    return _state.get('static_lplb', False) if _state is not None else _flag(_LPLB_FLAG, default=False)
+    return (_state.get('static_lplb', False) if _state is not None
+            else static_probs_path() is not None or _flag(_LPLB_FLAG, default=False))
 
 
 def _profile_policy():
@@ -89,6 +91,10 @@ def policy_factor():
     policy = (pcp_enabled(), host_enabled(), True) if fp4_selected() else (pcp_enabled(), host_enabled())
     if static_lplb_enabled():
         policy = (*policy, 'static_lplb')
+        path = (_state.get('static_lplb_path') if _state is not None
+                else static_probs_path())
+        if path is not None:
+            policy = (*policy, path)
     if pcp_enabled():
         policy = (*policy, _profile_policy())
         mode = inverse_rope_mode()
@@ -167,7 +173,9 @@ def check_health():
                     or _function(ModelRegistry.register_model) is not _state['register']
                     or _flag(_FLAG, default=False) != _state['enabled']
                     or _flag(_HOST_FLAG, default=False) != _state['host']
-                    or _flag(_LPLB_FLAG, default=False) != _state.get('static_lplb', False)
+                    or (static_probs_path() is not None or _flag(_LPLB_FLAG, default=False))
+                       != _state.get('static_lplb', False)
+                    or static_probs_path() != _state.get('static_lplb_path')
                     or (_state['enabled'] and _profile_policy() != _state['profile_worker'])
                     or fp4_selected() != _state.get('fp4', False)
                     or inverse_rope_mode() != _state.get('inverse_rope_mode', 'stock')
@@ -205,7 +213,8 @@ def activate_extension(context):
             return
         pcp_selected = _flag(_FLAG, default=False)
         host_selected = _flag(_HOST_FLAG, default=False)
-        lplb_selected = _flag(_LPLB_FLAG, default=False)
+        lplb_path = static_probs_path()
+        lplb_selected = lplb_path is not None or _flag(_LPLB_FLAG, default=False)
         from .layer_split_config import register_cli
         layout = register_cli()
         fp4 = fp4_selected()
@@ -250,6 +259,7 @@ def activate_extension(context):
             envs.environment_variables[_FACTOR] = policy_factor
             _state = dict(enabled=pcp_selected, host=host_selected, fp4=fp4,
                           static_lplb=lplb_selected,
+                          static_lplb_path=lplb_path,
                           inverse_rope_mode=rope_mode,
                           profile_worker=profile_worker,
                           layer_split_layout=layout,

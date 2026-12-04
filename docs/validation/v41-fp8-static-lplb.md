@@ -59,30 +59,45 @@ new workload calibration remains separate work.
 The current reviewed admission is V4.1 Channel-FP8 with 40 MoE layers, 384 logical
 experts, top-k 6, hidden size 5120 and expert intermediate size 2304. It requires
 TP1/DP8/EP8/PCP1/PP1/DCP1, the V2 runner, DeepEP low latency, and the owned
-DeepGEMM method. The default behavior remains unchanged until this opt-in is set:
+DeepGEMM method. Select the frozen probabilities before starting the server:
 
 ```bash
-export VLLM_HCU_DSV41_STATIC_LPLB=1
-export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_EXPERIMENTAL_LPLB_STATIC_PROBS=/path/to/lplb_decode_ep8_r32.pt
 ```
 
-Add the following to the established ordinary-FP8 launch configuration, using
-the converted file and its actual redundancy count:
+The path itself enables static LPLB, following SGLang's static-probability
+interface. No additional boolean switch or `--additional-config` JSON is
+required. The file supplies the physical placement and masses; the importer
+automatically uses weighted replica selection and derives the redundancy from
+`physical_experts - logical_experts`. For this run, 416 physical slots minus
+384 logical experts gives 32 redundant slots and 52 local slots per EP rank.
+The same validated CPU snapshot sizes allocation, copies checkpoint weights
+and scales, and initializes the router; the file is read once per target
+configuration. The inherited process environment does not enable target
+placement for native DSpark draft configurations.
+
+Keep the established ordinary-FP8 launch settings, including:
 
 ```bash
 --tensor-parallel-size 1 --data-parallel-size 8 \
 --enable-expert-parallel --expert-placement-strategy linear \
---all2all-backend deepep_low_latency --moe-backend deep_gemm \
---additional-config '{"hcu_static_eplb":{"static_probs_path":"/path/to/lplb_decode_ep8_r32.pt","num_redundant_experts":32,"static_dispatch_policy":"weighted"}}'
+--all2all-backend deepep_low_latency --moe-backend deep_gemm
 ```
 
-When importing a legacy EP8 PT without PT/sidecar topology metadata, add
-`"static_probs_ep_size":8` only after confirming its actual solver EP. The PT
-placement also supplies the expert weight fan-out plan; `expert_map_path` is
-mutually exclusive with `static_probs_path`. Global online EPLB, elastic EP,
-expert-weight filtering, LoRA, DBO, fault tolerance, monokernel and routing
-simulation are outside this admission. The native DSpark drafter retains its
-own expert placement.
+The artifact or its adjacent JSON sidecar must identify its source `ep_size`;
+it must match runtime EP8. An older file without that metadata must first have
+its confirmed source topology recorded or be explicitly converted offline.
+The importer never guesses EP from the filename. Changing the environment
+path after startup is rejected; replacing file contents does not refresh an
+already imported snapshot. Restart the server to select new probabilities.
+
+Global online EPLB, elastic EP, expert-weight filtering, LoRA, DBO, fault
+tolerance, monokernel and routing simulation are outside this admission. The
+native DSpark drafter retains its own expert placement. The earlier
+`VLLM_HCU_DSV41_STATIC_LPLB=1` plus `hcu_static_eplb` JSON entry is retained for
+reproducing the frozen measurements below. If both entries are supplied, their
+paths and redundancy must agree; static maps/calibration cannot be combined
+with the probability environment entry.
 
 The established FP4 indexer selection, when applicable, retains its existing
 decoder class, attention provider and post-construction bindings. The static
@@ -90,6 +105,17 @@ factory changes only its routed expert placement. Native indexer configurations
 continue through the native decoder path.
 
 ## Validation results and limits
+
+The environment-only entry passed 183 combined CPU runtime/static/FP4/owner
+regression tests, including 40 environment-entry cases. Separate artifact and
+offline-conversion tests passed 59 cases. These cover inferred redundancy,
+conflicting declarations, rejected topology, one-load snapshots, environment
+path changes and target/draft isolation. A CPU check using the actual frozen
+EP8/R32 artifact proved bitwise-equal placement, masses, replica tables and
+CDFs against the original entry, with one safe load reused for all 40 target
+layers and no JSON mutation. These entry checks did not generate model tokens
+or initialize a GPU context. Exact commands, source hashes and logs are under
+`run/dsv4.1/033/fp8_lplb_env_20261204`.
 
 The final runtime/static regression CPU suite passed 95 tests, including the
 existing FP4 decoder composition. Artifact tests cover dimensions, expert
@@ -231,5 +257,8 @@ pure transfer time from waiting.
 Performance and provenance records are
 `run/dsv4.1/033/fp8_lplb_validation_20261204/{baseline_performance_summary.json,candidate_performance_summary.json,candidate_step_comparison.json,candidate_operator_comparison.json,kernel_activity_breakdown.json,frozen_harness_finalcheck.json}`.
 Both source trees were clean throughout the frozen measurements. Adapter and
-Core production code were not changed. Any subsequent commit updates only this
-validation document; the evaluated production commit remains `2778cdaf`.
+Core production code were not changed. The environment-only configuration entry was added after these measurements;
+its CPU configuration/factory regression and actual-artifact equivalence
+checks are reported separately. It uses the same artifact importer and GPU
+router. No new full-model timing or HumanEval run is attributed to the entry
+change; the evaluated production commit remains `2778cdaf`.

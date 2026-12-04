@@ -266,7 +266,9 @@ class HcuV41PcpForCausalLM(native_vl.DeepseekV41ForCausalLM):
         from ..v41_pcp_activation import static_lplb_enabled
         if static_lplb_enabled():
             raise static_eplb.StaticEplbError(
-                'VLLM_HCU_DSV41_STATIC_LPLB=1 requires hcu_static_eplb.static_probs_path')
+                'static LPLB requires VLLM_EXPERIMENTAL_LPLB_STATIC_PROBS '
+                '(legacy VLLM_HCU_DSV41_STATIC_LPLB=1 requires '
+                'hcu_static_eplb.static_probs_path)')
         uses_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         if uses_pcp:
             from ..dsv41.kv_gather import install as install_kv_gather, install_compressed_prefill_gather
