@@ -32,7 +32,7 @@ def requested(config):
     if value is False:
         return False
     if value is not True:
-        raise ValueError("W4A8 draft final Post must be an explicit boolean")
+        raise ValueError("V4.1 draft final Post must be an explicit boolean")
     if not explicit:
         # Default admission must not resolve private native bodies for other
         # models/topologies. An explicit request retains the strict error path.
@@ -62,8 +62,13 @@ def _validate(config):
     from .dspark_agrs import _owned_quant_kind, is_owned_draft, draft_config
     from .dspark_graph import native_decode_dspark
     owned = is_owned_draft(config)
-    if _owned_quant_kind(config) != "ct_w4a8" or not (owned or native_decode_dspark(config)):
-        raise ValueError("Draft final Post requires the native W4A8 TP1 DP/EP target")
+    kind = _owned_quant_kind(config)
+    if kind not in ("ct_w4a8", "channel_fp8") or not (owned or native_decode_dspark(config)):
+        raise ValueError("Draft final Post requires the owned W4A8/Channel-FP8 TP1 DP/EP target")
+    if kind == "channel_fp8":
+        from .environment import fp8_fusions_enabled
+        if not fp8_fusions_enabled():
+            raise ValueError("Channel-FP8 draft final Post disabled by the custom-op policy")
     if owned:
         draft_config(config)  # Recheck the graph loader's fixed-capacity lease.
     mc = config.model_config
@@ -213,4 +218,4 @@ def initialize_owned(model, *, vllm_config, prefix):
         raise RuntimeError("Owned DSpark native implementation identity changed")
     constructor(model, vllm_config=vllm_config, prefix=prefix)
     logging.getLogger("vllm." + __name__).info(
-        "HCU W4A8 private draft final Post constructor admitted: H=5120 HC=4")
+        "HCU V4.1 private draft final Post constructor admitted: H=5120 HC=4")

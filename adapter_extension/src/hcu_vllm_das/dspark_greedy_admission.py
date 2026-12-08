@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Instance-owned admission for exact W4A8 greedy draft sampling."""
+"""Instance-owned admission for exact V4.1 greedy draft sampling."""
 from functools import lru_cache
 import logging
 import os
@@ -11,6 +11,25 @@ from hcu_adapter.operator_contracts import supports_operator_contract
 
 
 _LOG = logging.getLogger('vllm.' + __name__)
+
+
+def requested(config, *, native_ll, int8_head):
+    """Admit FP8 greedy sampling independently of its AG/RS transport.
+
+    Runtime support and the loaded-weight native preflight below still own
+    dtype, sampler, vocabulary and numerical admission. CT's existing LL
+    policy and INT8 Markov-head exclusion retain their previous behavior.
+    """
+    if int8_head:
+        return False
+    if native_ll:
+        return True
+    from .dspark_agrs import _owned_quant_kind
+    from .dspark_graph import native_decode_dspark
+    from .environment import fp8_fusions_enabled
+
+    return (_owned_quant_kind(config) == 'channel_fp8'
+            and fp8_fusions_enabled() and native_decode_dspark(config))
 
 
 @lru_cache(maxsize=1)
@@ -85,7 +104,7 @@ def supported(model, spec, num_reqs, hidden, *, require_qualification=True):
 @lru_cache(maxsize=1)
 def _log_admission():
     logging.getLogger('vllm.' + __name__).info(
-        'HCU W4A8 exact greedy Markov pointwise admitted: V129280 R256; native bias projection retained')
+        'HCU V4.1 exact greedy Markov pointwise admitted: V129280 R256; native bias projection retained')
 
 
 @torch.inference_mode()
