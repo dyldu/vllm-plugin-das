@@ -3,6 +3,7 @@
 """Owned decoder attention RMS and native CT input-quantization handoff."""
 import logging
 import math
+import os
 from functools import cache
 
 import torch
@@ -64,8 +65,31 @@ def _load_fused():
     return fused
 
 
+def _load_mhc_stage2(device):
+    if os.getenv('HCU_MHC_STAGE2_LIGHTOP', '1') == '0':
+        return None
+    try:
+        from hcu_adapter.kernels.mhc_boundary_triton import stage2_lightop_available
+        return stage2_lightop_available(device)
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except (ImportError, OSError, RuntimeError) as error:
+        _LOG.warning('HCU mHC Stage-2 LightOp unavailable, keeping separate seam norm: %s', error)
+        return None
+
+
+def _eligible_rms_norm(norm, device):
+    return (type(norm) is HcuRMSNorm
+            and norm.weight.device == device
+            and norm.weight.dtype == torch.bfloat16
+            and norm.hidden_size == 5120
+            and math.isfinite(norm.variance_epsilon) and norm.variance_epsilon >= 0
+            and norm.has_weight and norm.pass_weight
+            and norm.variance_size_override is None)
+
+
 def install_owned_decoder(decoder):
-    """Only this FP4 decoder's contiguous, separate attention norm is paired."""
+    """Install paired RMS/INT8 and (when eligible) fused mHC seam norm + INT8."""
     original = decoder.attn_norm
     projection = decoder.attn.fused_wqa_wkv
     scheme = getattr(projection, 'scheme', None)
@@ -97,5 +121,11 @@ def install_owned_decoder(decoder):
     if fused is None:
         return False
     decoder.attn_norm = PairedAttentionRMSNorm(original, fused)
-    _LOG.info('HCU W4A8 paired native RMS/dynamic INT8 enabled: %s', decoder.attn.prefix)
+    if (os.getenv('HCU_MHC_FUSE_SEAM_NORM', '1') != '0'
+            and _eligible_rms_norm(getattr(decoder, 'ffn_norm', None), original.weight.device)
+            and _load_mhc_stage2(original.weight.device) is not None):
+        decoder.fuse_seam_norm = True
+        _LOG.info('HCU W4A8 fused mHC seam RMS/INT8 enabled: %s', decoder.attn.prefix)
+    else:
+        _LOG.info('HCU W4A8 paired native RMS/dynamic INT8 enabled: %s', decoder.attn.prefix)
     return True
