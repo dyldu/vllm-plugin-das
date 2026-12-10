@@ -24,10 +24,42 @@ def _native_contract():
             getattr(native_spec, "DSparkSpeculator", None))
 
 
+def _int8_markov_kernel():
+    from .adapter_api import optional_adapter_module
+
+    return optional_adapter_module('hcu_adapter.kernels.dsv41_int8_markov_triton')
+
+
+def _is_int8_markov_w2(head):
+    w2_mod = head.markov_w2
+    w2 = getattr(w2_mod, 'weight', None)
+    w2_scale = getattr(w2_mod, 'weight_scale', None)
+    scheme = getattr(w2_mod, 'scheme', None)
+    return (
+        isinstance(w2, torch.Tensor)
+        and w2.dtype == torch.int8
+        and w2.shape == (256, 129280)
+        and w2.t().is_contiguous()
+        and isinstance(w2_scale, torch.Tensor)
+        and w2_scale.dtype == torch.float32
+        and w2_scale.shape in ((129280, 1), (129280,))
+        and w2_scale.is_contiguous()
+        and w2_scale.device == w2.device
+        and getattr(w2_mod, 'bias', None) is None
+        and getattr(w2_mod, 'tp_size', 0) == 1
+        and scheme is not None
+        and getattr(scheme, 'strategy', None) == 'channel'
+        and not getattr(scheme, 'is_static_input_scheme', True)
+        and getattr(scheme, 'input_symmetric', False)
+    )
+
+
 def supported(model, spec, num_reqs, hidden, *, require_qualification=True):
     steps = getattr(spec, 'num_speculative_steps', None)
     tokens = getattr(spec, 'draft_tokens', None)
-    if (not getattr(model, '_hcu_markov_pointwise', False)
+    bf16_enabled = bool(getattr(model, '_hcu_markov_pointwise', False))
+    int8_enabled = bool(getattr(model, '_hcu_markov_int8_fused', False))
+    if ((not bf16_enabled and not int8_enabled)
             or getattr(spec, 'model', None) is not model
             or type(num_reqs) is not int or not 1 <= num_reqs <= 64
             or type(steps) is not int or not 1 <= steps <= 7
@@ -47,20 +79,29 @@ def supported(model, spec, num_reqs, hidden, *, require_qualification=True):
     w1, w2 = embedding.weight, head.markov_w2.weight
     if (embedding.max_norm is not None or embedding._forward_hooks
             or embedding._forward_pre_hooks
-            or w1.shape != (129280, 256) or w2.shape != w1.shape
-            or w1.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16
-            or not (w1.is_cuda and w1.is_contiguous() and w2.is_contiguous())
+            or w1.shape != (129280, 256)
+            or w1.dtype != torch.bfloat16
+            or not (w1.is_cuda and w1.is_contiguous())
             or w2.device != w1.device or hidden.device != w1.device
             or hidden.dtype != torch.bfloat16 or hidden.ndim != 2
             or hidden.shape[1] != 5120):
         return False
     processor = model.logits_processor
-    if (head.markov_w2.quant_method.__class__.__name__ != 'UnquantizedEmbeddingMethod'
-            or head.markov_w2.tp_size != 1
-            or processor.head_dtype not in (None, torch.bfloat16)
+    if (processor.head_dtype not in (None, torch.bfloat16)
             or processor.scale != 1.0 or processor.soft_cap is not None
             or processor.logits_as_input or processor.org_vocab_size != 129280):
         return False
+    if bf16_enabled:
+        if (w2.shape != w1.shape or w2.dtype != torch.bfloat16
+                or not w2.is_contiguous()
+                or head.markov_w2.quant_method.__class__.__name__ != 'UnquantizedEmbeddingMethod'
+                or head.markov_w2.tp_size != 1):
+            return False
+    else:
+        kernel = _int8_markov_kernel()
+        if (kernel is None or not hasattr(kernel, 'fused_int8_markov_greedy')
+                or not _is_int8_markov_w2(head)):
+            return False
     if (not isinstance(tokens, torch.Tensor) or tokens.ndim != 2
             or tokens.shape[0] < num_reqs or tokens.shape[1] != steps
             or tokens.dtype != torch.int64 or tokens.stride(1) != 1
@@ -97,7 +138,8 @@ def qualify_markov(model, spec):
     if native_spec is None or type(spec) is not native_spec:
         return False
     head = getattr(getattr(model, 'model', None), 'markov_head', None)
-    if head is None or not getattr(model, '_hcu_markov_pointwise', False):
+    if head is None or not (getattr(model, '_hcu_markov_pointwise', False)
+                            or getattr(model, '_hcu_markov_int8_fused', False)):
         return False
     device = head.markov_w1.weight.device
     if device.type != 'cuda':
@@ -157,12 +199,24 @@ def qualify_markov(model, spec):
 
 
 def _write_draft_tokens(model, spec, num_reqs, base):
-    from .dspark_greedy_pointwise import greedy
-
     anchors = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
     head = model.model.markov_head
+    base_3d = base.view(num_reqs, spec.num_speculative_steps, 129280)
+    if getattr(model, '_hcu_markov_int8_fused', False):
+        kernel = _int8_markov_kernel()
+        kernel.fused_int8_markov_greedy(
+            head.markov_w1.weight,
+            head.markov_w2.weight.t(),
+            head.markov_w2.weight_scale,
+            base_3d,
+            anchors,
+            out=spec.draft_tokens[:num_reqs],
+        )
+        return
+    from .dspark_greedy_pointwise import greedy
+
     greedy(head.markov_w1.weight, head.markov_w2.weight,
-           base.view(num_reqs, spec.num_speculative_steps, 129280), anchors,
+           base_3d, anchors,
            bias_fn=model.markov_bias, embed_fn=model.markov_embed,
            out=spec.draft_tokens[:num_reqs])
 

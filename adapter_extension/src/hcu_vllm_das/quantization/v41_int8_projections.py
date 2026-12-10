@@ -34,6 +34,32 @@ def _int8_o_proj(self, attn_out, positions):
     z = None
     if pages is not None and pages.complete_prompts and pages.has_cached_prefix:
         z = kernel.try_grouped_projection(x, self.wo_a.weight, self.wo_a.weight_scale)
+    if z is None and rows and getattr(self, '_wo_b_scale', None) is None and x.dtype == torch.bfloat16:
+        wo_b = getattr(self, 'wo_b', None)
+        fused_fn = getattr(kernel, 'grouped_projection_quantized', None)
+        if (wo_b is not None and callable(fused_fn)
+                and getattr(wo_b, 'bias', None) is None
+                and not (getattr(wo_b, 'tp_size', 1) != 1 and getattr(wo_b, 'reduce_results', False))
+                and not getattr(wo_b, '_forward_hooks', None)
+                and not getattr(wo_b, '_forward_pre_hooks', None)
+                and getattr(wo_b, 'input_scale', None) is None
+                and getattr(wo_b, 'azp_adj', None) is None):
+            scheme = getattr(wo_b, 'scheme', None)
+            w_b = getattr(wo_b, 'weight', None)
+            ws_b = getattr(wo_b, 'weight_scale', None)
+            if (scheme is not None
+                    and getattr(scheme, 'strategy', None) == 'channel'
+                    and not getattr(scheme, 'is_static_input_scheme', True)
+                    and getattr(scheme, 'input_symmetric', False)
+                    and isinstance(w_b, torch.Tensor) and w_b.dtype == torch.int8
+                    and w_b.ndim == 2 and w_b.shape[0] == 8192
+                    and isinstance(ws_b, torch.Tensor) and ws_b.dtype == torch.float32):
+                quantized = fused_fn(x, self.wo_a.weight, self.wo_a.weight_scale)
+                if quantized is not None:
+                    z_q, z_s = quantized
+                    return torch.ops.vllm.int8_scaled_mm_func(
+                        z_q, w_b, z_s, ws_b, x.dtype, None
+                    )
     if z is None:
         z = kernel.grouped_projection(x, self.wo_a.weight, self.wo_a.weight_scale)
     return self._wo_b_after_wo_a(z.flatten(1))
