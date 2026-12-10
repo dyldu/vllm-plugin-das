@@ -223,8 +223,12 @@ class Fp4Attention(rocm.DeepseekV41ROCMAiterMLAAttention, _Fp4CommonAttention):
 
             self._int8_wq_b_device = configured_device(self.indexer.vllm_config)
         from .qnorm_token_fp8 import configure
+        from .qnorm_token_int8 import configure as configure_int8
 
         self._hcu_qnorm_token_fp8 = configure(self, cfg)
+        self._hcu_qnorm_token_int8 = (
+            None if self._hcu_qnorm_token_fp8 is not None else configure_int8(self, cfg)
+        )
 
     def _o_proj(self, attn_out, positions):
         if self._hcu_wo_a_layout and wo_a_layout.supported(self, attn_out):
@@ -328,10 +332,14 @@ class Fp4Attention(rocm.DeepseekV41ROCMAiterMLAAttention, _Fp4CommonAttention):
 
     def _split_qkv_and_norm(self, qr_kv):
         from .qnorm_token_fp8 import try_split
+        from .qnorm_token_int8 import try_split as try_split_int8
 
         fused = try_split(self, qr_kv)
         if fused is not None:
             return fused
+        fused_int8 = try_split_int8(self, qr_kv)
+        if fused_int8 is not None:
+            return fused_int8
         qr, qr_scale, kv = super()._split_qkv_and_norm(qr_kv)
         if (self._int8_wq_b_device is not None and type(self) is Fp4Attention
                 and type(self.indexer) is Fp4Indexer
