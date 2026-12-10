@@ -30,8 +30,26 @@ def _int8_markov_kernel():
     return optional_adapter_module('hcu_adapter.kernels.dsv41_int8_markov_triton')
 
 
+def _has_sglang_vocab_head_provider(w2_mod) -> bool:
+    from .w4a8_projections import _hip_requested
+
+    if _hip_requested():
+        return True
+    quant_method = getattr(w2_mod, 'quant_method', None)
+    if quant_method is None:
+        return False
+    apply_fn = getattr(quant_method, 'apply', None)
+    if (getattr(quant_method, '_hcu_sglang_hip_vocab_head', False)
+            or getattr(apply_fn, '_hcu_sglang_hip_vocab_head', False)):
+        return True
+    cls_apply = getattr(type(quant_method), 'apply', None)
+    return cls_apply is not None and getattr(apply_fn, '__func__', None) is not cls_apply
+
+
 def _is_int8_markov_w2(head):
     w2_mod = head.markov_w2
+    if _has_sglang_vocab_head_provider(w2_mod):
+        return False
     w2 = getattr(w2_mod, 'weight', None)
     w2_scale = getattr(w2_mod, 'weight_scale', None)
     scheme = getattr(w2_mod, 'scheme', None)
@@ -133,11 +151,15 @@ def _log_admission():
 def qualify_markov(model, spec):
     """Compare against the native sampling loop with the loaded draft weights."""
     declared, _, native_spec = _native_contract()
+    head = getattr(getattr(model, 'model', None), 'markov_head', None)
+    if (getattr(model, '_hcu_markov_int8_fused', False)
+            and head is not None
+            and _has_sglang_vocab_head_provider(getattr(head, 'markov_w2', None))):
+        return False
     if declared:
         return True
     if native_spec is None or type(spec) is not native_spec:
         return False
-    head = getattr(getattr(model, 'model', None), 'markov_head', None)
     if head is None or not (getattr(model, '_hcu_markov_pointwise', False)
                             or getattr(model, '_hcu_markov_int8_fused', False)):
         return False
