@@ -48,7 +48,7 @@ def _has_qkv_contract():
     except (ImportError, OSError, AttributeError):
         return False
     return (callable(fused_qkv)
-            and supports_operator_contract(native, 'dsv41_q_rope_and_padded_kv_insert'))
+            and supports_operator_contract(native, 'dsv41_q_rope_and_padded_kv_insert', version=2))
 
 
 # Provider declarations can be checked without a device in the coordinator.
@@ -61,7 +61,7 @@ def _native_op():
 
 def preflight_admitted():
     """Compile-cache factor for the result in the current worker process."""
-    return _fused_rope_enabled() and bool(_qualified_devices)
+    return _fused_rope_enabled() and (_NATIVE_BUILD_MATCHES or bool(_qualified_devices))
 
 
 def supported(q, kv, cache, slots, positions, cos_sin):
@@ -136,12 +136,17 @@ def _q_kv_rope_fused_512(
                 amax = tl.max(tl.abs(v), axis=1)
                 s_raw = tl.maximum(amax, 1e-4) / 448.0
                 s_bits = s_raw.to(tl.uint32, bitcast=True)
+                is_inf = (s_bits >> 23) >= 255
                 has_mant = (s_bits & 0x007fffff) != 0
-                exp_u32 = ((s_bits >> 23) & 0xff) + has_mant.to(tl.uint32)
-                exp_u32 = tl.minimum(tl.maximum(exp_u32, 1), 254)
+                exp_u32 = tl.where(is_inf, 255, ((s_bits >> 23) & 0xff) + has_mant.to(tl.uint32))
+                exp_u32 = tl.minimum(tl.maximum(exp_u32, 1), 255)
                 exp_u8 = tl.where(tl.arange(0, 8) < 7, exp_u32, 0).to(tl.uint8)
                 tl.store(Cache + scale_base + tl.arange(0, 8), exp_u8)
-                inv_scale = ((254 - exp_u32) << 23).to(tl.float32, bitcast=True)
+                inv_scale = tl.where(
+                    exp_u32 >= 255,
+                    0.0,
+                    ((254 - exp_u32) << 23).to(tl.float32, bitcast=True),
+                )
                 q_fp32 = tl.minimum(tl.maximum(v * inv_scale[:, None], -448.0), 448.0)
                 q_u8 = q_fp32.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
                 tl.store(Cache + tok_base + col_n, q_u8, mask=valid_n)
@@ -197,14 +202,19 @@ def qualify_qkv_split(device):
                     slots[1::3] = -1
                     pages = max(4, (2 * rows + block_size - 1) // block_size)
                     for count, pitch in ((rows, 0), (rows // 2, 128)):
+                        kv_case = kv
+                        if rows == 64 and pitch == 0:
+                            kv_case = kv.clone()
+                            kv_case[0, 10] = float('inf')
+                            kv_case[-1, 70] = float('-inf')
                         expected_backing = torch.full(
                             (pages, block_size * 584 + pitch), 17, dtype=torch.uint8, device=device)
                         actual_backing = expected_backing.clone()
                         expected_cache = expected_backing[:, :block_size * 584]
                         actual_cache = actual_backing[:, :block_size * 584].view(pages, block_size, 584)
-                        expected_q = fused(q, kv, expected_cache, slots[:count], positions,
+                        expected_q = fused(q, kv_case, expected_cache, slots[:count], positions,
                                            cos_sin, 64, 1e-6, block_size, False, False, True, False)
-                        actual_q = _split_qkv(q, kv, actual_cache, slots[:count], positions, cos_sin)
+                        actual_q = _split_qkv(q, kv_case, actual_cache, slots[:count], positions, cos_sin)
                         if (expected_q.shape != actual_q.shape or expected_q.dtype != actual_q.dtype
                                 or not torch.equal(expected_q.view(torch.uint8), actual_q.view(torch.uint8))
                                 or not torch.equal(expected_backing, actual_backing)):

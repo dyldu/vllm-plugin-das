@@ -35,10 +35,12 @@ class Fp4Query(tuple):
 
     @property
     def bf16(self):
-        if self._bf16 is None and self._lazy_bf16 is not None:
+        if self._bf16 is not None:
+            return self._bf16
+        if self._lazy_bf16 is not None:
             q, positions, rope = self._lazy_bf16
-            self._bf16 = rotate_bf16(q, positions, rope)
-        return self._bf16
+            return rotate_bf16(q, positions, rope)
+        return None
 
     def _bf16_meta(self):
         if self._bf16 is not None:
@@ -521,6 +523,7 @@ def execute(layer, hidden, query, weights):
             (cache.shape[0], page_records * 68), (cache.stride(0), 1)
         )
         pages = active_prefill_pages()
+        prefill_bf16 = None
         gathered = None
         for chunk in meta.prefill.chunks:
             # Core marks additional query slices over the same gathered KV.
@@ -554,8 +557,10 @@ def execute(layer, hidden, query, weights):
                 row_end = min(end, row_start + rows)
                 lo, hi = row_start - start, row_end - start
                 ks, ke = chunk.cu_seqlen_ks[lo:hi], chunk.cu_seqlen_ke[lo:hi]
+                if prefill_bf16 is None:
+                    prefill_bf16 = query.bf16
                 logits = p.prefill(
-                    (query.bf16[row_start:row_end].contiguous(), None), gathered,
+                    (prefill_bf16[row_start:row_end].contiguous(), None), gathered,
                     weights[row_start:row_end].contiguous(), ks, ke,
                     False, prefill_width, None, None)
                 # LightOp columns are relative to each query's K window.
