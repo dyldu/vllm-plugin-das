@@ -58,6 +58,16 @@ def fp8_fusions_enabled() -> bool:
     return _flag(_MASTER_SWITCH, default=True)
 
 
+def shared_expert_overlap_mode() -> str:
+    """Optional CT W4A8 LL scheduling; include its effective mode in cache keys."""
+    if not fp8_fusions_enabled():
+        return "off"
+    mode = os.environ.get("HCU_DSV41_LL_SHARED_OVERLAP", "off").strip().lower()
+    if mode not in ("off", "dispatch", "aux"):
+        raise ValueError("HCU_DSV41_LL_SHARED_OVERLAP must be off, dispatch or aux")
+    return mode
+
+
 def dsv41_profile_worker_enabled() -> bool:
     """Use rank-local PCP memory profiling by default; allow explicit rollback.
 
@@ -112,6 +122,7 @@ def register_compile_factors(vllm_envs: object) -> None:
     factors = {
         _RMS_NORM_COMPILE_FACTOR: rms_norm_enabled,
         _FP8_FUSIONS_COMPILE_FACTOR: fp8_fusions_enabled,
+        "VLLM_HCU_DAS_SHARED_EXPERT_OVERLAP_MODE": shared_expert_overlap_mode,
     }
     # Validate every owner before publishing anything, including on re-entry.
     for name, getter in factors.items():

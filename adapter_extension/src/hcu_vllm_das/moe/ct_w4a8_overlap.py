@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Opt-in shared-expert scheduling using the existing DeepEP LL receive hook.
+
+No IPC kernel, pinned-layout, or Down-GEMM/combine-SBO interface is required.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+import torch
+
+from ..environment import shared_expert_overlap_mode as shared_mode
+
+
+_active = ContextVar("hcu_ct_ll_shared_forward", default=None)
+
+
+class StreamBranch:
+    """Reusable events for a branch joined by its caller in the same forward."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.ready = torch.cuda.Event()
+        self.done = torch.cuda.Event()
+
+    def fork(self, main):
+        self.ready.record(main)
+
+    def finish(self):
+        self.done.record(self.stream)
+
+    def join(self, main):
+        self.done.wait(main)
+
+
+def active_forward():
+    return _active.get()
+
+
+def apply_ll_overlap(kernel, kwargs):
+    # OFF and AUX leave the kernel/communication path unchanged. AUX is
+    # scheduled by native SharedExperts.maybe_forward_async and its wait().
+    if shared_mode() != "dispatch":
+        return kernel.apply(**kwargs)
+    shared = kwargs["shared_experts"]
+    branch = getattr(shared, "_hcu_ct_dispatch_branch", None)
+    if branch is None:
+        return kernel.apply(**kwargs)
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExpertsOrder
+    from vllm.v1.worker.ubatching import dbo_enabled
+
+    shared_input = kwargs["shared_experts_input"]
+    if (dbo_enabled() or shared._determine_shared_experts_order(shared_input)
+            != SharedExpertsOrder.MK_INTERNAL_OVERLAPPED):
+        return kernel.apply(**kwargs)
+    prepare = kernel.prepare_finalize
+    # Only our LL prepare installs the matching dispatch receive-hook seam.
+    from .ct_w4a8_prepare import HcuCTLLPrepareAndFinalize
+    if not isinstance(prepare, HcuCTLLPrepareAndFinalize):
+        return kernel.apply(**kwargs)
+    if shared._output[shared._output_idx] is not None:
+        raise RuntimeError("DSV4.1 LL shared output slot is already occupied")
+    compute = getattr(shared, "_run_layer", shared._layer)
+    main = torch.cuda.current_stream(kwargs["hidden_states"].device)
+    forward = LLForward(prepare, main, (branch, lambda: compute(shared_input)))
+    with forward.scope():
+        output = kernel.apply(**dict(kwargs, shared_experts=None))
+    if forward.shared_output is None or shared._output[shared._output_idx] is not None:
+        raise RuntimeError("DSV4.1 LL shared output slot disagrees with dispatch scheduling")
+    shared._output[shared._output_idx] = forward.shared_output
+    return output
+
+
+class LLForward:
+    """Launch shared compute before dispatch recv; join before publishing output."""
+
+    def __init__(self, prepare, main, shared):
+        self.prepare = prepare
+        self.main = main
+        self.shared = shared
+        self.shared_output = None
+        self._shared_pending = False
+
+    @contextmanager
+    def scope(self):
+        if _active.get() is not None:
+            raise RuntimeError("DSV4.1 LL overlap requires a non-reentrant forward")
+        token = _active.set(self)
+        try:
+            yield
+        finally:
+            try:
+                if self._shared_pending:
+                    self.shared[0].join(self.main)
+            finally:
+                _active.reset(token)
+
+    def launch_shared(self):
+        branch, compute = self.shared
+        branch.fork(self.main)
+        with torch.cuda.stream(branch.stream):
+            branch.ready.wait(branch.stream)
+            try:
+                self.shared_output = compute()
+            finally:
+                branch.finish()
+                self._shared_pending = True
+
+    def receive_after_shared_launch(self, hook):
+        # Drain the receive hook even if shared compute raises, matching the
+        # outstanding native communication operation before unwinding scope.
+        try:
+            self.launch_shared()
+        finally:
+            hook()
+
+
+def bind_shared_overlap(model):
+    """Bind only admitted TP1 W4A8 target instances; Core classes stay native."""
+    if shared_mode() == "off":
+        return
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+    from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExpertsOrder
+    from vllm.models.deepseek_v4.amd.model import DeepseekV4MLP
+    from ..quantization.ct_w4a8_method import HcuCTW4A8MoEMethod
+
+    for runner in model.modules():
+        if not isinstance(runner, MoERunner):
+            continue
+        method = runner.routed_experts.quant_method
+        if (not isinstance(method, HcuCTW4A8MoEMethod)
+                or method._backend != "deepep_low_latency"
+                or method.moe.num_experts != 384):
+            continue
+        shared = runner.shared_experts
+        if (shared is None or shared.enable_dbo or shared._stream is None
+                or hasattr(shared, "_hcu_ct_dispatch_branch")):
+            continue
+        layer = shared._layer
+        if (type(layer) is not DeepseekV4MLP
+                or layer.down_proj.reduce_results
+                or getattr(layer, "shard_sequence_parallel", False)
+                or any(proj.tp_size != 1 for proj in (layer.gate_up_proj, layer.down_proj))):
+            continue
+        shared._hcu_ct_dispatch_branch = StreamBranch(shared._stream)
+        if callable(getattr(shared, "maybe_forward_async", None)):
+            _bind_aux_order(shared, SharedExpertsOrder)
+
+
+def _bind_aux_order(shared, order):
+    original = shared._determine_shared_experts_order
+
+    def determine(hidden_states):
+        selected = original(hidden_states)
+        if selected == order.MK_INTERNAL_OVERLAPPED and shared_mode() == "aux":
+            return order.MULTI_STREAM_OVERLAPPED
+        return selected
+
+    shared._determine_shared_experts_order = determine
