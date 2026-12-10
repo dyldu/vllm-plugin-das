@@ -196,7 +196,7 @@ def route(monkeypatch):
     ns = dict(__name__='int8_test.fp4_indexer', torch=torch,
               common=NS(DeepseekV4Indexer=NativeIndexer, fused_indexer_q_rope_quant=index_q),
               rocm=NS(DeepseekV41ROCMAiterMLAAttention=NativeAttention),
-              _Fp4CommonAttention=object, Fp4Query=lambda *args: args,
+              _Fp4CommonAttention=object, Fp4Query=lambda *args, lazy_bf16=None: (*args, 'bf16') if lazy_bf16 is not None else args,
               rotate_bf16=lambda *_: 'bf16', qualify_qkv_split=lambda _: False,
               wo_a_layout=NS(configured=lambda *_: False))
     exec(compile(ast.Module(body=list(definitions.values()), type_ignores=[]), str(source), 'exec'), ns)
