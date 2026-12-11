@@ -28,3 +28,16 @@ The first test attempt assigned a read-only native property in its fixture;
 the corrected fixture uses the actual property. No numeric tolerance changed.
 Whole HumanEval164, actual dispatch traces and paired serving performance are
 still required before claiming a model-level benefit.
+
+## TRA-114 review synchronization (2026-12-11)
+
+A lazy `Fp4Query` no longer stores rotated BF16 values across executions that
+reuse the same buffers. Each execution materializes its query once locally,
+so row chunks share that execution's values while later batches see updated
+query/position buffers. Split Q/KV preserves native Inf scale-byte behavior
+and requires operator contract version 2 before bypassing qualification.
+
+Source: `b0fa7de02ec6e620525a7e1f55b73a3f86459ad6`. CPU contracts passed
+105 cases (one device test skipped), plus 18 draft Q/RoPE cases. The changing
+batch regression simulates buffer reuse on CPU; it is not a HIP Graph result.
+Earlier device/model/performance results apply to their recorded revisions.

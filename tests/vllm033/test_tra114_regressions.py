@@ -67,6 +67,7 @@ def test_f001_fp4_query_never_caches_stale_bf16_across_piecewise_batches(monkeyp
         k_cache=SimpleNamespace(prefix="idx", kv_cache=torch.zeros((1, 1, 1, 68), dtype=torch.uint8)),
         max_model_len=16,
         fp4_max_logits_bytes=1 << 20,
+        fp4_widen_short_prefill=False,
         candidate_blocks=None,
         candidate_write=False,
         candidate_block_size=128,
@@ -89,7 +90,7 @@ def test_f001_fp4_query_never_caches_stale_bf16_across_piecewise_batches(monkeyp
     monkeypatch.setattr(fp4_indexer_lightop, "providers", lambda: providers)
     monkeypatch.setattr(fp4_indexer_lightop, "active_prefill_pages", lambda: None)
     monkeypatch.setattr(fp4_indexer_lightop, "physical_page_records", lambda c: 1)
-    monkeypatch.setattr(fp4_indexer_lightop, "prefill_chunk_rows", lambda *_a: 2)  # 2 row slices per execute
+    monkeypatch.setattr(fp4_indexer_lightop, "prefill_chunk_rows", lambda *_a, **_kw: 2)  # 2 row slices per execute
 
     hidden = torch.empty((4, 64))
     weights = torch.ones((4, 32), dtype=torch.float32)
