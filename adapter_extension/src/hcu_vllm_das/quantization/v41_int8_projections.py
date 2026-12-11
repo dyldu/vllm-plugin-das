@@ -3,12 +3,72 @@
 from types import MethodType
 
 import torch
+from vllm.model_executor.kernels.linear.scaled_mm.triton import (
+    TritonInt8ScaledMMLinearKernel,
+)
+from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsLinearMethod,
 )
+from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
+    CompressedTensorsW8A8Int8,
+)
+from vllm.models.deepseek_v41.amd import rocm
 
 from ..adapter_api import optional_adapter_module
 from ..dsa_prefill_pages import active_prefill_pages
+
+_WO_B_CONSUMER = rocm.DeepseekV41ROCMAiterMLAAttention._wo_b_after_wo_a
+_WO_B_FORWARD = RowParallelLinear.forward
+
+
+def _can_bypass_wo_b(self, wo_b, x) -> bool:
+    if (torch.nn.modules.module._global_forward_hooks
+            or torch.nn.modules.module._global_forward_pre_hooks
+            or getattr(wo_b, '_forward_hooks', None)
+            or getattr(wo_b, '_forward_pre_hooks', None)):
+        return False
+    if (rocm.DeepseekV41ROCMAiterMLAAttention._wo_b_after_wo_a is not _WO_B_CONSUMER
+            or getattr(getattr(self, '_wo_b_after_wo_a', None), '__func__', None) is not _WO_B_CONSUMER):
+        return False
+    if (getattr(getattr(wo_b, 'forward', None), '__func__', None) is not _WO_B_FORWARD
+            or getattr(wo_b, 'bias', None) is not None
+            or getattr(wo_b, 'return_bias', False)
+            or getattr(wo_b, 'skip_bias_add', False)
+            or not (getattr(wo_b, 'input_is_parallel', True) or getattr(wo_b, 'tp_size', 1) == 1)
+            or (getattr(wo_b, 'tp_size', 1) != 1 and getattr(wo_b, 'reduce_results', False))
+            or getattr(wo_b, 'input_scale', None) is not None
+            or getattr(wo_b, 'azp_adj', None) is not None):
+        return False
+    quant_method = getattr(wo_b, 'quant_method', None)
+    if (not isinstance(quant_method, CompressedTensorsLinearMethod)
+            or type(quant_method).__name__ not in ('CompressedTensorsLinearMethod', 'HcuDSV41Int8LinearMethod')
+            or getattr(getattr(quant_method, 'apply', None), '__func__', None)
+            is not getattr(type(quant_method), 'apply', None)):
+        return False
+    scheme = getattr(wo_b, 'scheme', None)
+    kernel = getattr(scheme, 'kernel', None)
+    if (type(scheme) is not CompressedTensorsW8A8Int8
+            or getattr(type(scheme), 'apply_weights', None) is not CompressedTensorsW8A8Int8.apply_weights
+            or getattr(scheme, 'strategy', None) != 'channel'
+            or getattr(scheme, 'is_static_input_scheme', True)
+            or not getattr(scheme, 'input_symmetric', False)
+            or type(kernel) is not TritonInt8ScaledMMLinearKernel
+            or getattr(getattr(kernel, 'apply_weights', None), '__func__', None)
+            is not TritonInt8ScaledMMLinearKernel.apply_weights):
+        return False
+    w_b = getattr(wo_b, 'weight', None)
+    ws_b = getattr(wo_b, 'weight_scale', None)
+    return (
+        isinstance(w_b, torch.Tensor) and w_b.dtype == torch.int8
+        and w_b.ndim == 2 and w_b.shape[0] == 8192 and w_b.shape[1] > 0
+        and w_b.device == x.device
+        and (w_b.is_contiguous() or w_b.t().is_contiguous())
+        and isinstance(ws_b, torch.Tensor) and ws_b.dtype == torch.float32
+        and ws_b.device == x.device
+        and ws_b.shape in ((w_b.shape[1],), (w_b.shape[1], 1))
+        and ws_b.is_contiguous()
+    )
 
 
 class _GroupedInt8Method(CompressedTensorsLinearMethod):
@@ -34,6 +94,16 @@ def _int8_o_proj(self, attn_out, positions):
     z = None
     if pages is not None and pages.complete_prompts and pages.has_cached_prefix:
         z = kernel.try_grouped_projection(x, self.wo_a.weight, self.wo_a.weight_scale)
+    if z is None and rows and getattr(self, '_wo_b_scale', None) is None and x.dtype == torch.bfloat16:
+        wo_b = getattr(self, 'wo_b', None)
+        fused_fn = getattr(kernel, 'grouped_projection_quantized', None)
+        if wo_b is not None and callable(fused_fn) and _can_bypass_wo_b(self, wo_b, x):
+            quantized = fused_fn(x, self.wo_a.weight, self.wo_a.weight_scale)
+            if quantized is not None:
+                z_q, z_s = quantized
+                return torch.ops.vllm.int8_scaled_mm_func(
+                    z_q, wo_b.weight, z_s, wo_b.weight_scale, x.dtype, None
+                )
     if z is None:
         z = kernel.grouped_projection(x, self.wo_a.weight, self.wo_a.weight_scale)
     return self._wo_b_after_wo_a(z.flatten(1))
