@@ -1,7 +1,8 @@
-# DSpark verification on gfx938
+# DSpark verify and vocabulary projection on gfx938
 
 The vLLM 0.33 V2 runner already captures proposal generation, including the
-five ordered Markov steps, in the DSpark DFlash graph. This change appends the target projection
+five ordered Markov steps, in the DSpark DFlash graph. This change puts the
+draft vocabulary projection in that graph and appends the target projection
 and Core rejection kernels to uniform target FULL graphs. Target and draft
 keep their own graph, KV writes and sampling state. Core still owns scheduler
 updates, accepted lengths, request commit and async output copies.
@@ -14,8 +15,16 @@ It requires graph capture with separate FULL decode graphs, fixed verification
 lengths and no LoRA, sleep, microbatching or elastic EP. The existing launch
 configuration is sufficient. Eager and PIECEWISE execution stay with Core.
 
-* Capture requires the original shared BF16 LM head, no hooks, an unchanged
-  sampler and one-chunk verification. The target uses Core's own projection.
+* A shared, unquantized, unpadded BF16 head of shape `[129280, 5120]` allows
+  two groups of four adjacent DP ranks. Each group gathers the padded hidden
+  rows, multiplies them by a live slice of 32,320 vocabulary rows per worker
+  and returns the logits to their owners via all-to-all. The vocabulary
+  columns are reassembled in their original order. All eight workers vote on
+  admission before either capture. Both projections use Core's synchronized
+  graph sizes, including ranks with no real requests. Above 60 rows the graph
+  uses the existing head locally. The full weights remain available for eager
+  execution and in-place updates. An INT8 head, a modified processor or an
+  unsupported group keeps Core projection and sampling.
 * For uniform six-token verification, the live logits rows are exactly the
   unpadded prefix. The runner copies the current slot map, prefill lengths,
   temperature and seeds into fixed-address storage before replay. It uses the
@@ -30,7 +39,7 @@ configuration is sufficient. Eager and PIECEWISE execution stay with Core.
 
 ## Validation
 
-Run the host tests with vLLM 0.33 and the V4.1 Adapter and Plugin packages. The HCU
+Run the host tests on a vLLM 0.33 installation with both packages. The HCU
 suite exercises standard and synthetic rejection with the same target and
 draft logits, changed request order, variable padding and rotated sampler
 buffer addresses.
@@ -38,14 +47,20 @@ buffer addresses.
 ```bash
 python3 -m pytest -q tests/vllm033/test_dspark_verify_graph.py
 python3 -m pytest -q tests/vllm033/gfx938/test_dspark_verify_graph_hcu.py
+torchrun --standalone --nproc-per-node=8 tests/vllm033/gfx938/probe_dspark_vp.py
 ```
 
-A startup log reports the number of captured verify graphs. Use the line
-with `profiling=False`. Confirm actual use separately by checking that the
-target model and its rejection kernel share a graph launch in a device trace.
+The eight-device probe first changes a single worker's logits scale and
+checks that no worker enters the VP groups. It then checks requalification,
+graph replay, independent inputs and an in-place weight change. The maximum
+relative L2 error against a local full projection must be below 0.0005.
+
+Check the startup log for `VP4=True profiling=False` and confirm both the
+all-gather and the all-to-all for the relevant head shapes in a device trace.
+Device profiling changes timings.
 
 For service comparisons, keep the model, eight devices, graph sizes, prompt
 and output lengths and request distribution fixed. Compare TPOT and output
 tokens per second with profiling disabled. A synthetic acceptance distribution
 only measures decode speed. Use real prefill and standard DSpark sampling
-for task accuracy.
+for task accuracy. The new reduction order can change BF16 rounding.

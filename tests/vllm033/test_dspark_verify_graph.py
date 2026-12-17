@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host-side DSpark graph admission and output ownership."""
+"""Host-side DSpark graph admission, ownership, and vocabulary row order."""
 from dataclasses import replace
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -12,7 +13,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-from hcu_vllm_das.dsv41 import decode_graph, decode_runner
+from hcu_vllm_das.dsv41 import decode_graph, decode_runner, vocab_parallel
 from hcu_vllm_das.dsv41.verify_tail import VerifyTail
 
 FULL = BatchExecutionDescriptor(CUDAGraphMode.FULL, 24, 4, 6)
@@ -168,6 +169,62 @@ def test_only_same_replay_instance_can_be_consumed_once():
         buf.zero_()
     assert counts.tolist() == rejected.tolist() == [0, 1]
     assert torch.equal(result.sampled_token_ids, torch.arange(12).reshape(2, 6))
+
+
+def test_vp4_preserves_full_vocab_order(monkeypatch):
+    dist = vocab_parallel.dist
+    weights = torch.arange(32 * 8).view(32, 8).float()
+    inputs = torch.arange(4 * 3 * 8).view(4, 3, 8).float()
+    group_id = object()
+
+    def gather(dest, local, *, group):
+        assert group is group_id and torch.equal(local, inputs[rank])
+        dest.copy_(inputs.flatten(0, 1))
+
+    def exchange(dest, local, *, group):
+        assert group is group_id
+        assert torch.equal(local, inputs.flatten(0, 1) @ weights.chunk(4)[rank].T)
+        dest.copy_(torch.cat([inputs[rank] @ w.T for w in weights.chunk(4)]))
+
+    monkeypatch.setattr(dist, "all_gather_single", gather, raising=False)
+    monkeypatch.setattr(dist, "all_to_all_single", exchange)
+    for rank in range(4):
+        plan = vocab_parallel.VocabParallel(None, group_id, weights.chunk(4)[rank])
+        assert torch.equal(plan.project(inputs[rank]), inputs[rank] @ weights.T)
+
+
+def test_disagreeing_rank_prevents_group_creation(monkeypatch):
+    from vllm.distributed import parallel_state
+
+    dp = NS(world_size=8, ranks=list(range(8)), cpu_group=object())
+    runner = NS(get_model=lambda: None, get_draft_model=lambda: None, device="cpu",
+                model_config=NS(dtype=torch.bfloat16))
+    dist = vocab_parallel.dist
+    monkeypatch.setattr(parallel_state, "get_dp_group", lambda: dp)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 8)
+    monkeypatch.setattr(vocab_parallel, "plain_head", lambda *args: True)
+
+    def reduce(flag, op, group):
+        assert group is dp.cpu_group and op == dist.ReduceOp.MIN and flag.item() == 1
+        flag.zero_()
+
+    monkeypatch.setattr(dist, "all_reduce", reduce)
+    monkeypatch.setattr(dist, "new_group", Mock(side_effect=AssertionError))
+    assert vocab_parallel.prepare_projection(runner, True) is None
+    dist.new_group.assert_not_called()
+
+
+def test_shutdown_releases_both_graphs_before_communicator(monkeypatch):
+    events = []
+    runner = decode_runner.DecodeRunner.__new__(decode_runner.DecodeRunner)
+    runner.device = "cuda"
+    runner._projection = NS(close=lambda: events.append("comm"))
+    runner.cudagraph_manager = NS(release_graphs=lambda: events.append("target"))
+    runner.speculator = NS(query_cudagraph_manager=NS(release_graphs=lambda: events.append("draft")))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _: events.append("sync"))
+    monkeypatch.setattr(GPUModelRunner, "shutdown", lambda _: events.append("core"))
+    runner.shutdown()
+    assert events == ["sync", "target", "draft", "core", "comm"]
 
 
 def test_only_unmodified_full_vocab_rejection_is_folded():
