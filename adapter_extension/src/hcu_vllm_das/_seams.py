@@ -179,9 +179,11 @@ def _qualify_dspark_markov(context):
 def _dspark_graph_install():
     from hcu_adapter.bridges.vllm_model_load import register_post_model_load
     from .dspark_graph import install_dspark_graph_support
+    from .dsv41 import decode_graph
 
     installed = install_dspark_graph_support()
     register_post_model_load('das-hcu-dsv41-dspark-markov', _qualify_dspark_markov)
+    decode_graph.install()
     return installed
 
 

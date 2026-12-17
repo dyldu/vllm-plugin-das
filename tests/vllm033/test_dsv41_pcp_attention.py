@@ -69,7 +69,7 @@ def test_only_actual_local_queries_enter_native_attention(monkeypatch, actual):
     torch.nn.Module.__init__(obj)
     obj.swa_cache_layer = NS(prefix="swa")
     monkeypatch.setattr(bridge, "get_forward_context", lambda: NS(
-        attn_metadata={"swa": NS(num_decode_tokens=actual, num_prefill_tokens=0)}))
+        attn_metadata={"swa": NS(num_decodes=actual, num_decode_tokens=actual, num_prefill_tokens=0)}))
     calls = []
     def core(self, q, kv, positions, output):
         calls.append(q.shape[0])
