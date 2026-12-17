@@ -53,11 +53,12 @@ def uniform_verify(batch, padded_reqs):
 
 
 class VerifyTail:
-    def __init__(self, runner):
+    def __init__(self, runner, projection):
         self.inputs = runner.input_buffers
         self.sampler = runner.sampler
         self.reject = runner.rejection_sampler
         self.draft_logits = runner.speculator.draft_logits
+        self.projection = projection
         self.head = runner.model.compute_logits
         self.results = {}
         device = runner.device
@@ -83,7 +84,10 @@ class VerifyTail:
     def record(self, desc, hidden, warmup):
         rows = desc.num_tokens
         n = desc.num_reqs
-        logits = self.head(hidden)
+        if self.projection is not None and self.projection.supports(rows):
+            logits = self.projection.project(hidden)
+        else:
+            logits = self.head(hidden)
         idx = self.indices[:n]
         expanded = idx.repeat_interleave(6)
         local = self.local[:rows]

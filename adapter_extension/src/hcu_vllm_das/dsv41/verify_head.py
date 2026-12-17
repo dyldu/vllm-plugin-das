@@ -28,7 +28,7 @@ def plain_head(target, draft, device):
             or not original_method(target, "compute_logits", native_vl.DeepseekV41ForCausalLM.compute_logits)
             or not original_method(llm, "compute_logits", native.DeepseekV41LLMForCausalLM.compute_logits)
             or not original_method(draft, "compute_logits", DSparkDeepseekV4ForCausalLM.compute_logits)
-            or not original_method(draft, "compute_draft_logits", DSparkDeepseekV4ForCausalLM.compute_draft_logits)):
+            or not original_method(draft, "compute_draft_logits", type(draft).compute_draft_logits)):
         return False
     method = head.quant_method
     if (type(method) not in (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)

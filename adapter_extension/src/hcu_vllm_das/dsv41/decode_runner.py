@@ -8,8 +8,8 @@ from vllm.logger import init_logger
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager, ModelCudaGraphManager
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-from .verify_head import plain_head
 from .verify_tail import VerifyTail, supports_verify
+from .vocab_parallel import draft_projection, prepare_projection
 
 logger = init_logger(f"vllm.{__name__}")
 
@@ -69,12 +69,18 @@ class DecodeRunner(GPUModelRunner):
         props = torch.cuda.get_device_properties(self.device)
         eligible = (getattr(props, "gcnArchName", "").split(":")[0] == "gfx938"
                     and not envs.VLLM_BATCH_INVARIANT and supports_verify(self))
-        eligible = (eligible and self.model_config.dtype == torch.bfloat16
-                    and plain_head(self.get_model(), self.get_draft_model(), self.device))
-        manager.tail = VerifyTail(self) if eligible else None
-        size = super().capture_model(profile_only=profile_only)
-        logger.info("HCU DSpark verify graphs=%d profiling=%s",
-                    len(manager.tail.results) if manager.tail else 0, profile_only)
+        projection = prepare_projection(self, eligible, getattr(self, "_projection", None))
+        if projection is not None:
+            self._projection = projection
+        manager.tail = VerifyTail(self, projection) if projection is not None else None
+        token = draft_projection.set(projection)
+        try:
+            size = super().capture_model(profile_only=profile_only)
+        finally:
+            draft_projection.reset(token)
+        logger.info("HCU DSpark verify graphs=%d VP4=%s profiling=%s",
+                    len(manager.tail.results) if manager.tail else 0,
+                    projection is not None, profile_only)
         return size
 
     def execute_model(self, *args, **kwargs):
@@ -101,3 +107,18 @@ class DecodeRunner(GPUModelRunner):
             if result is not None:
                 return result
         return super().sample(hidden_states, input_batch, grammar_output)
+
+    def shutdown(self):
+        projection = getattr(self, "_projection", None)
+        if projection is not None:
+            # RCCL waits for every graph that still references the communicator.
+            # Release both managers even if a caller kept a reference to one.
+            torch.cuda.synchronize(self.device)
+            for manager in (self.cudagraph_manager,
+                            getattr(self.speculator, "query_cudagraph_manager", None)):
+                if manager is not None:
+                    manager.release_graphs()
+        super().shutdown()
+        if projection is not None:
+            projection.close()
+            self._projection = None

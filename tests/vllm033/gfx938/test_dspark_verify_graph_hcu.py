@@ -50,7 +50,7 @@ def test_verify_graph_uses_current_request_state(method):
     runner = NS(sampler=sampler, rejection_sampler=reject, input_buffers=inputs, device=device,
                 speculator=NS(draft_logits=draft), max_num_reqs=slots,
                 model=NS(compute_logits=lambda x: x))
-    tail = VerifyTail(runner)
+    tail = VerifyTail(runner, None)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -97,3 +97,29 @@ def test_verify_graph_uses_current_request_state(method):
                 assert torch.equal(prior[0], prior[1])
             prior = (result.sampled_token_ids, result.sampled_token_ids.clone())
     torch.cuda.current_stream().wait_stream(stream)
+
+
+@pytest.mark.hcu
+@pytest.mark.skipif(not (torch.cuda.is_available() and torch.version.hip),
+                    reason="vLLM AMD model import probes the active GPU")
+def test_draft_projection_only_within_capture_and_for_current_draft(monkeypatch):
+    from hcu_vllm_das.dsv41 import vocab_parallel
+    from hcu_vllm_das.models.dsv41_dspark import HcuDSparkDeepseekV41ForCausalLM as Draft
+
+    monkeypatch.setattr(Draft.__base__, "compute_draft_logits", lambda self, x: x + 2)
+    draft = Draft.__new__(Draft)
+    torch.nn.Module.__init__(draft)
+    draft.model = NS(norm=lambda x: x * 3)
+    other = Draft.__new__(Draft)
+    x = torch.ones(60, 2)
+    projection = vocab_parallel.VocabParallel(draft, None, None)
+    projection.project = lambda x: x * 5
+    token = vocab_parallel.draft_projection.set(projection)
+    try:
+        assert torch.equal(draft.compute_draft_logits(x), x * 15)
+        assert torch.equal(other.compute_draft_logits(x), x + 2)
+        large = torch.ones(65, 2)
+        assert torch.equal(draft.compute_draft_logits(large), large + 2)
+    finally:
+        vocab_parallel.draft_projection.reset(token)
+    assert torch.equal(draft.compute_draft_logits(x), x + 2)

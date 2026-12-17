@@ -188,6 +188,15 @@ class HcuDSparkDeepseekV41ForCausalLM(HcuDSV41DraftWeightAliasModel):
                 attn.kv_mxfp8,
             )
 
+    def compute_draft_logits(self, hidden_states):
+        # Only the DP-synchronized DFlash graph has a fixed collective order.
+        from ..dsv41.vocab_parallel import draft_projection
+
+        plan = draft_projection.get()
+        if plan is not None and plan.draft is self and plan.supports(hidden_states.shape[0]):
+            return plan.project(self.model.norm(hidden_states))
+        return super().compute_draft_logits(hidden_states)
+
     def sample_sequential(self, speculator, num_reqs, head_hidden):
         from hcu_vllm_das.dspark_greedy_admission import sample_sequential
         if sample_sequential(self, speculator, num_reqs, head_hidden):

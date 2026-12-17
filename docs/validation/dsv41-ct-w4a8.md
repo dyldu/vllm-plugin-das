@@ -1,7 +1,7 @@
 # CT W4A8 HCU migration on vLLM 0.33
 
 For five-token DSpark on single-node EP8, see the separate
-[verify graphs](dsv41-dspark-verify.md) notes.
+[verify graphs and vocabulary projection](dsv41-dspark-verify.md) notes.
 
 ## Scope and source anchors
 
