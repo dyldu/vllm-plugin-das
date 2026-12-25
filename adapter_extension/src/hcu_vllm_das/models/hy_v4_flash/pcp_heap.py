@@ -10,6 +10,7 @@ _MIB = 1024 * 1024
 # glibc malloc.h. These options apply to future heap growth and trimming.
 _M_TRIM_THRESHOLD = -1
 _M_TOP_PAD = -2
+_M_ARENA_MAX = -8
 
 
 def _glibc():
@@ -35,6 +36,10 @@ def tune_heap():
     libc = _glibc()
     if libc is None:
         return False
+    # This only limits future arenas. glibc does not destroy existing
+    # arenas or promise to reset a previously cached arena limit.
+    if libc.mallopt(_M_ARENA_MAX, 1) != 1:
+        _LOG.warning("glibc declined the HY4 worker arena limit")
     pad = 16 * _MIB
     if (libc.mallopt(_M_TOP_PAD, pad) != 1
             or libc.mallopt(_M_TRIM_THRESHOLD, 2 * pad) != 1):

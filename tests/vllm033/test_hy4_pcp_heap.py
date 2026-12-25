@@ -18,7 +18,7 @@ def test_worker(monkeypatch):
     monkeypatch.setattr(heap, "_glibc", lambda: libc)
     assert heap.tune_heap()
     assert libc.mallopt.call_args_list == [
-        call(-2, 16 * 1024**2), call(-1, 32 * 1024**2),
+        call(-8, 1), call(-2, 16 * 1024**2), call(-1, 32 * 1024**2),
     ]
 
 
@@ -29,6 +29,16 @@ def test_missing_or_incompatible_allocator(monkeypatch):
         NS(gnu_get_libc_version=True, malloc=1), NS(malloc=2),
     ]))
     assert not heap.tune_heap()
+
+
+def test_refused_arena_limit_keeps_padding(monkeypatch):
+    libc = Mock()
+    libc.mallopt.side_effect = [0, 1, 1]
+    monkeypatch.setattr(heap, "_glibc", lambda: libc)
+    assert heap.tune_heap()
+    assert libc.mallopt.call_args_list == [
+        call(-8, 1), call(-2, 16 * 1024**2), call(-1, 32 * 1024**2),
+    ]
 
 
 def test_refused_option(monkeypatch):
@@ -46,7 +56,20 @@ def test_real_heap_in_child():
 
 
 if __name__ == "__main__":
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+
+    before = dict(os.environ)
     assert heap.tune_heap()
+    assert dict(os.environ) == before
+
+    def allocate(n):
+        return sum(len(bytearray(n)) for _ in range(500))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert list(pool.map(allocate, range(8000, 8016))) == [
+            n * 500 for n in range(8000, 8016)
+        ]
     data = [bytearray(8192) for _ in range(6000)]
     assert sum(len(buf) for buf in data) == 8192 * 6000
     del data
