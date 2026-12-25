@@ -14,14 +14,15 @@
 // Optional second bank for 1 MiB arenas. CPython's 64-bit object pool
 // and a large data stack may request the same size through this API.
 // Pointer ownership is never transferred between size classes.
-enum { CAPACITY = 8 };
+// Retain only returned arenas. No allocation is made to fill the bank.
+enum { SMALL_CAPACITY = 8, LARGE_CAPACITY = 96 };
 typedef struct {
     size_t size, capacity;
-    _Atomic(void *) slots[CAPACITY];
+    _Atomic(void *) slots[LARGE_CAPACITY];
     _Atomic unsigned long long requests, hits, returns, released;
 } Bank;
-static Bank small = {.size = 32768, .capacity = CAPACITY};
-static Bank large = {.size = 1048576, .capacity = 4};
+static Bank small = {.size = 32768, .capacity = SMALL_CAPACITY};
+static Bank large = {.size = 1048576, .capacity = LARGE_CAPACITY};
 static PyObjectArenaAllocator parent;
 static _Atomic int enabled;
 static _Atomic int use_large;

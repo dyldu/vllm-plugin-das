@@ -148,7 +148,7 @@ def _exercise():
         for x in blocks:
             x[0] = trial + 1
         del blocks, x
-        assert 0 < cache.stats()['slots1m'] <= 4
+        assert 0 < cache.stats()['slots1m'] <= 96
         assert mixed(trial)
     after = cache.stats()
     assert after['alloc1m'] > before['alloc1m']
@@ -159,7 +159,21 @@ def _exercise():
     cache.enable_large(True)
     blocks = [bytearray(395) for _ in range(20000)]
     del blocks
-    assert 0 < cache.stats()['slots1m'] <= 4
+    assert 0 < cache.stats()['slots1m'] <= 96
+    # A burst can return more than four arenas even with short requests.
+    # Fill the bank, reuse it and confirm the bound without a length setting.
+    for i in range(2):
+        before = cache.stats()
+        data = [list(range(1000, 257000)) for _ in range(6)]
+        assert all(len(x) == 256000 and x[-1] == 256999 for x in data)
+        del data
+        after = cache.stats()
+        assert 32 < after['slots1m'] <= 96
+        if i:
+            assert after['reused1m'] - before['reused1m'] >= 32
+    cache.enable_large(False)
+    assert cache.stats()['slots1m'] == 0
+    cache.enable_large(True)
     child = os.fork()
     if child == 0:
         try:
