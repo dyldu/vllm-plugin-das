@@ -66,6 +66,7 @@ def configure_worker(config):
     try:
         helper = _arena()
         helper.enable(True)
+        helper.enable_large(True)
     except (ImportError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         _LOG.warning("Skipping PCP arena reuse (%s)", type(exc).__name__)
         return False
