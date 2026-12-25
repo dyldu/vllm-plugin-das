@@ -54,7 +54,7 @@ def expanded_logits(q, cache, weights, upper, owner, request_table, width):
     """The caller checked G4 admission and the workspace budget."""
     n = q.shape[0]
     batch, columns = request_table.shape[0], width // 64
-    assert n % 4 == 0 and 128 <= n <= 1024
+    assert n % 4 == 0 and 0 < n <= 1024
     assert q.is_contiguous() and q.dtype == torch.float8_e4m3fn and q.shape == (n, 1, 16, 128)
     assert owner.shape == upper.shape == (n,) and owner.dtype == torch.int64
     assert upper.dtype == torch.int32 and weights.dtype == torch.float32 and weights.shape == (n, 16)
