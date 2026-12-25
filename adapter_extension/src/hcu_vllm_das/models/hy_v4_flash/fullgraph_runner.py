@@ -306,11 +306,9 @@ def create(cfg, device):
     from .pcp_runtime import require_worker, use_plugin_runner
 
     if use_plugin_runner(cfg):
-        from .pcp_heap import tune_heap
         from .pcp_runner import FlashPCPModelRunner
 
         require_worker(device)
-        tune_heap(cfg)
         return FlashPCPModelRunner(cfg, device)
     return runner_class()(cfg, device)
 

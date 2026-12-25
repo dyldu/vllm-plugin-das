@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Process-local glibc tuning for an admitted HY4 Flash PCP8 producer."""
+"""Process-local glibc tuning for a HY4 Flash worker."""
 
 import ctypes
 import logging
 import sys
-
-from .pcp_host_memory import is_pcp8_producer
 
 _LOG = logging.getLogger(__name__)
 _MIB = 1024 * 1024
@@ -32,16 +30,14 @@ def _glibc():
         return None
 
 
-def tune_heap(config):
+def tune_heap():
     """Run at worker creation, outside the request path and the parent."""
-    if not is_pcp8_producer(config):
-        return False
     libc = _glibc()
     if libc is None:
         return False
     pad = 16 * _MIB
     if (libc.mallopt(_M_TOP_PAD, pad) != 1
             or libc.mallopt(_M_TRIM_THRESHOLD, 2 * pad) != 1):
-        _LOG.warning("glibc did not apply all PCP worker heap settings")
+        _LOG.warning("glibc did not apply all HY4 worker heap settings")
         return False
     return True

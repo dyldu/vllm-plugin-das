@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check worker eligibility and glibc calls without changing the test runner."""
+"""Check worker-local glibc calls without changing the test runner."""
 
 from pathlib import Path
 import subprocess
@@ -12,33 +12,11 @@ import pytest
 from hcu_vllm_das.models.hy_v4_flash import pcp_heap as heap
 
 
-def _producer():
-    return NS(
-        kv_transfer_config=NS(kv_role="kv_producer"),
-        model_config=NS(max_model_len=262144),
-        parallel_config=NS(tensor_parallel_size=1, prefill_context_parallel_size=8,
-                           data_parallel_size=1, pipeline_parallel_size=1,
-                           decode_context_parallel_size=1, enable_expert_parallel=True),
-    )
-
-
-def test_other_roles_and_topologies(monkeypatch):
-    get_libc = Mock()
-    monkeypatch.setattr(heap, "_glibc", get_libc)
-    cfg = _producer()
-    cfg.kv_transfer_config.kv_role = "kv_consumer"
-    assert not heap.tune_heap(cfg)
-    cfg = _producer()
-    cfg.parallel_config.prefill_context_parallel_size = 4
-    assert not heap.tune_heap(cfg)
-    get_libc.assert_not_called()
-
-
-def test_producer(monkeypatch):
+def test_worker(monkeypatch):
     libc = Mock()
     libc.mallopt.return_value = 1
     monkeypatch.setattr(heap, "_glibc", lambda: libc)
-    assert heap.tune_heap(_producer())
+    assert heap.tune_heap()
     assert libc.mallopt.call_args_list == [
         call(-2, 16 * 1024**2), call(-1, 32 * 1024**2),
     ]
@@ -46,18 +24,18 @@ def test_producer(monkeypatch):
 
 def test_missing_or_incompatible_allocator(monkeypatch):
     monkeypatch.setattr(heap.ctypes, "CDLL", Mock(side_effect=OSError))
-    assert not heap.tune_heap(_producer())
+    assert not heap.tune_heap()
     monkeypatch.setattr(heap.ctypes, "CDLL", Mock(side_effect=[
         NS(gnu_get_libc_version=True, malloc=1), NS(malloc=2),
     ]))
-    assert not heap.tune_heap(_producer())
+    assert not heap.tune_heap()
 
 
 def test_refused_option(monkeypatch):
     libc = Mock()
     libc.mallopt.return_value = 0
     monkeypatch.setattr(heap, "_glibc", lambda: libc)
-    assert not heap.tune_heap(_producer())
+    assert not heap.tune_heap()
 
 
 def test_real_heap_in_child():
@@ -68,7 +46,7 @@ def test_real_heap_in_child():
 
 
 if __name__ == "__main__":
-    assert heap.tune_heap(_producer())
+    assert heap.tune_heap()
     data = [bytearray(8192) for _ in range(6000)]
     assert sum(len(buf) for buf in data) == 8192 * 6000
     del data
