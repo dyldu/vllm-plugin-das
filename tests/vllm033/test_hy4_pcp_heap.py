@@ -12,14 +12,26 @@ import pytest
 from hcu_vllm_das.models.hy_v4_flash import pcp_heap as heap
 
 
-def test_worker(monkeypatch):
+@pytest.mark.parametrize("single, pad", [(False, 16), (True, 256)])
+def test_worker(monkeypatch, single, pad):
     libc = Mock()
     libc.mallopt.return_value = 1
     monkeypatch.setattr(heap, "_glibc", lambda: libc)
+    probe = Mock(return_value=single)
+    monkeypatch.setattr(heap, "_single_arena", probe)
     assert heap.tune_heap()
+    probe.assert_called_once_with(libc)
     assert libc.mallopt.call_args_list == [
-        call(-8, 1), call(-2, 16 * 1024**2), call(-1, 32 * 1024**2),
+        call(-8, 1), call(-2, pad * 1024**2), call(-1, 2 * pad * 1024**2),
     ]
+
+
+def test_missing_heap_statistics():
+    assert not heap._single_arena(NS())
+    libc = Mock()
+    libc.open_memstream.return_value = None
+    assert not heap._single_arena(libc)
+    libc.malloc_info.assert_not_called()
 
 
 def test_missing_or_incompatible_allocator(monkeypatch):
@@ -59,6 +71,8 @@ if __name__ == "__main__":
     from concurrent.futures import ThreadPoolExecutor
     import os
 
+    second = heap._glibc()
+    assert isinstance(heap._single_arena(second), bool)
     before = dict(os.environ)
     assert heap.tune_heap()
     assert dict(os.environ) == before
