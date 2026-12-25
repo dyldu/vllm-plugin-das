@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bounded CPython arena reuse inside an admitted Flash PCP worker."""
+"""Bounded CPython arena reuse in a HY4 Flash worker."""
 
 from functools import cache
 import logging
@@ -7,18 +7,6 @@ from pathlib import Path
 import sys
 
 _LOG = logging.getLogger(__name__)
-
-
-def is_pcp8_producer(config):
-    # The factory has already checked the Flash model, V2, PCP and gfx936.
-    p = config.parallel_config
-    return (
-        getattr(config.kv_transfer_config, "kv_role", None) == "kv_producer"
-        and (p.tensor_parallel_size, p.prefill_context_parallel_size,
-             p.data_parallel_size, p.pipeline_parallel_size,
-             p.decode_context_parallel_size) == (1, 8, 1, 1, 1)
-        and p.enable_expert_parallel
-    )
 
 
 def _supported():
@@ -57,21 +45,17 @@ def _arena():
         return module
 
 
-def configure_worker(config):
-    """Called after cache initialization, only from FlashPCPModelRunner."""
-    if not is_pcp8_producer(config) or not _supported():
+def configure_worker():
+    """Install bounded reuse in this worker, independently of parallelism."""
+    if not _supported():
         return False
     import subprocess
 
     try:
         helper = _arena()
-        # Prefer a larger bank only for long contexts. The bound is a
-        # retention ceiling, not an up-front allocation.
-        length = getattr(config.model_config, "max_model_len", 0) or 0
-        helper.large_capacity(96 if length >= 262144 else 4)
         helper.enable(True)
         helper.enable_large(True)
     except (ImportError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
-        _LOG.warning("Skipping PCP arena reuse (%s)", type(exc).__name__)
+        _LOG.warning("Skipping HY4 arena reuse (%s)", type(exc).__name__)
         return False
     return True

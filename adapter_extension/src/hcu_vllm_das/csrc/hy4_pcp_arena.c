@@ -14,14 +14,15 @@
 // Optional second bank for 1 MiB arenas. CPython's 64-bit object pool
 // and a large data stack may request the same size through this API.
 // Pointer ownership is never transferred between size classes.
-enum { SMALL_CAP = 8, DEFAULT_LARGE_CAP = 4, MAX_LARGE_CAP = 96 };
+// Retain only returned arenas. No allocation is made to fill the bank.
+enum { SMALL_CAPACITY = 8, LARGE_CAPACITY = 96 };
 typedef struct {
     size_t size, capacity;
-    _Atomic(void *) slots[MAX_LARGE_CAP];
+    _Atomic(void *) slots[LARGE_CAPACITY];
     _Atomic unsigned long long requests, hits, returns, released;
 } Bank;
-static Bank small = {.size = 32768, .capacity = SMALL_CAP};
-static Bank large = {.size = 1048576, .capacity = DEFAULT_LARGE_CAP};
+static Bank small = {.size = 32768, .capacity = SMALL_CAPACITY};
+static Bank large = {.size = 1048576, .capacity = LARGE_CAPACITY};
 static PyObjectArenaAllocator parent;
 static _Atomic int enabled;
 static _Atomic int use_large;
@@ -107,28 +108,6 @@ static PyObject *configure(PyObject *self, PyObject *value) {
     Py_RETURN_NONE;
 }
 
-// Set the bound before the allocator is installed. 256K prompt token lists
-// transiently require multiple 1 MiB arenas in each producer. No eager
-// allocation. The reserve contains only blocks actually returned by Python.
-static PyObject *large_capacity(PyObject *self, PyObject *value) {
-    if (!PyLong_CheckExact(value)) {
-        PyErr_SetString(PyExc_TypeError, "expected an integer arena count");
-        return NULL;
-    }
-    long count = PyLong_AsLong(value);
-    if (PyErr_Occurred()) return NULL;
-    if (count != DEFAULT_LARGE_CAP && count != MAX_LARGE_CAP) {
-        PyErr_SetString(PyExc_ValueError, "1 MiB arena count must be 4 or 96");
-        return NULL;
-    }
-    if (installed && (size_t)count != large.capacity) {
-        PyErr_SetString(PyExc_RuntimeError, "set 1 MiB capacity before arena activation");
-        return NULL;
-    }
-    if (!installed) large.capacity = (size_t)count;
-    Py_RETURN_NONE;
-}
-
 static PyObject *enable_large(PyObject *self, PyObject *value) {
     if (!PyBool_Check(value)) {
         PyErr_SetString(PyExc_TypeError, "expected a bool");
@@ -147,7 +126,7 @@ static int stored(Bank *b) {
 }
 
 static PyObject *stats(PyObject *self, PyObject *ignored) {
-    return Py_BuildValue("{s:i,s:K,s:K,s:K,s:K,s:i,s:i,s:K,s:K,s:K,s:K,s:i,s:i}",
+    return Py_BuildValue("{s:i,s:K,s:K,s:K,s:K,s:i,s:i,s:K,s:K,s:K,s:K,s:i}",
                          "enabled", atomic_load(&enabled),
                          "alloc32", atomic_load(&small.requests),
                          "reused", atomic_load(&small.hits),
@@ -159,12 +138,10 @@ static PyObject *stats(PyObject *self, PyObject *ignored) {
                          "reused1m", atomic_load(&large.hits),
                          "returned1m", atomic_load(&large.returns),
                          "released1m", atomic_load(&large.released),
-                         "slots1m", stored(&large),
-                         "capacity1m", (int)large.capacity);
+                         "slots1m", stored(&large));
 }
 
 static PyMethodDef methods[] = {
-    {"large_capacity", large_capacity, METH_O, "Select 4 or 96 MiB before activation."},
     {"enable_large", enable_large, METH_O, "Control the separate 1 MiB bank."},
     {"enable", configure, METH_O, "Toggle bounded reuse in this interpreter process."},
     {"stats", stats, METH_NOARGS, "Read the worker's arena reuse counters."},

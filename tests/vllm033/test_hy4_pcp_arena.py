@@ -19,48 +19,65 @@ memory = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(memory)
 
 
-def _producer():
-    return NS(
-        kv_transfer_config=NS(kv_role="kv_producer"),
-        model_config=NS(max_model_len=262144),
-        parallel_config=NS(tensor_parallel_size=1, prefill_context_parallel_size=8,
-                           data_parallel_size=1, pipeline_parallel_size=1,
-                           decode_context_parallel_size=1, enable_expert_parallel=True),
-    )
-
-
-@pytest.mark.parametrize("length, slots", [(None, 4), (61440, 4), (262143, 4),
-                                           (262144, 96), (524288, 96)])
-def test_automatic_reuse(monkeypatch, length, slots):
+def test_automatic_reuse(monkeypatch):
     helper = Mock()
     monkeypatch.setattr(memory, "_supported", lambda: True)
     monkeypatch.setattr(memory, "_arena", lambda: helper)
-    config = _producer()
-    config.model_config.max_model_len = length
-    assert memory.configure_worker(config)
-    helper.large_capacity.assert_called_once_with(slots)
+    assert memory.configure_worker()
     helper.enable.assert_called_once_with(True)
     helper.enable_large.assert_called_once_with(True)
 
 
-def test_guarded_worker(monkeypatch):
+def test_unsupported_runtime(monkeypatch):
     build = Mock()
     monkeypatch.setattr(memory, "_arena", build)
-    monkeypatch.setattr(memory, "_supported", lambda: True)
-    cfg = _producer()
-    cfg.kv_transfer_config.kv_role = "kv_consumer"
-    assert not memory.configure_worker(cfg)
-    cfg.kv_transfer_config = None
-    assert not memory.configure_worker(cfg)
-    for field in ("prefill_context_parallel_size", "tensor_parallel_size",
-                  "pipeline_parallel_size", "data_parallel_size",
-                  "decode_context_parallel_size", "enable_expert_parallel"):
-        cfg = _producer()
-        setattr(cfg.parallel_config, field, False if field == "enable_expert_parallel" else 2)
-        assert not memory.configure_worker(cfg)
     monkeypatch.setattr(memory, "_supported", lambda: False)
-    assert not memory.configure_worker(_producer())
+    assert not memory.configure_worker()
     build.assert_not_called()
+
+
+@pytest.mark.parametrize("pcp, tp, ep, role, length", [
+    (1, 1, False, None, 8192),
+    (1, 2, True, "kv_consumer", 32768),
+    (2, 4, False, None, 65536),
+    (4, 2, False, "kv_producer", 131072),
+    (8, 1, True, "kv_producer", 262144),
+])
+def test_model_state_hook(monkeypatch, pcp, tp, ep, role, length):
+    # Load just the model state with a CPU stub for Core. No PCP runner,
+    # rank, transfer connector or command-line options are required.
+    package = "_hy4_test_state"
+    cfg = NS(parallel_config=NS(prefill_context_parallel_size=pcp,
+                                tensor_parallel_size=tp, enable_expert_parallel=ep),
+             kv_transfer_config=NS(kv_role=role) if role else None,
+             model_config=NS(max_model_len=length))
+    configure = Mock()
+    platform = Mock(return_value=True)
+    parent = Mock()
+
+    class State:
+        def __init__(self, config):
+            parent(config)
+
+    for key, module in {
+        "vllm.models.deepseek_v41.nvidia.model_state": NS(DeepseekV41ModelState=State),
+        package: NS(__path__=[]),
+        package + ".pcp_positions": NS(prepare_pcp_positions=Mock()),
+        package + ".pcp_runtime": NS(check_stock_worker=Mock()),
+        package + ".runtime": NS(is_hcu_platform=platform),
+        package + ".pcp_host_memory": NS(configure_worker=configure),
+    }.items():
+        monkeypatch.setitem(sys.modules, key, module)
+    spec = importlib.util.spec_from_file_location(
+        package + ".model_state", _SOURCE.with_name("model_state.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.HYV4FlashModelState(cfg)
+    parent.assert_called_once_with(cfg)
+    configure.assert_called_once_with()
+    platform.return_value = False
+    module.HYV4FlashModelState(cfg)
+    configure.assert_called_once_with()
 
 
 @pytest.mark.parametrize("error", [
@@ -70,15 +87,14 @@ def test_guarded_worker(monkeypatch):
 def test_unavailable_helper(monkeypatch, error):
     monkeypatch.setattr(memory, "_supported", lambda: True)
     monkeypatch.setattr(memory, "_arena", Mock(side_effect=error))
-    assert not memory.configure_worker(_producer())
+    assert not memory.configure_worker()
 
 
-@pytest.mark.parametrize("slots", [4, 96])
-def test_reuse_and_release_in_subprocess(slots):
+def test_reuse_and_release_in_subprocess():
     if (not memory._supported() or not shutil.which("cc")
             or not (Path(sysconfig.get_path("include")) / "Python.h").is_file()):
         pytest.skip("requires Linux CPython 3.12, C compiler and Python headers")
-    subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), str(slots)],
+    subprocess.run([sys.executable, "-B", str(Path(__file__).resolve())],
                    timeout=90, check=True)
 
 
@@ -99,17 +115,6 @@ def _exercise():
     small = frames(2150)
     large = frames(4200)
     assert not cache.stats()['enabled']
-    assert cache.stats()['capacity1m'] == 4
-    for bad in (0, -1, 97, True, 4., '96', None):
-        try:
-            cache.large_capacity(bad)
-        except (TypeError, ValueError):
-            pass
-        else:
-            raise AssertionError(bad)
-    slots = int(sys.argv[1])
-    cache.large_capacity(slots)
-    assert cache.stats()['capacity1m'] == slots and cache.stats()['slots1m'] == 0
     for enabled in (False, True, False, True):
         cache.enable(enabled)
         before = cache.stats()
@@ -143,7 +148,7 @@ def _exercise():
         for x in blocks:
             x[0] = trial + 1
         del blocks, x
-        assert 0 < cache.stats()['slots1m'] <= slots
+        assert 0 < cache.stats()['slots1m'] <= 96
         assert mixed(trial)
     after = cache.stats()
     assert after['alloc1m'] > before['alloc1m']
@@ -154,22 +159,18 @@ def _exercise():
     cache.enable_large(True)
     blocks = [bytearray(395) for _ in range(20000)]
     del blocks
-    assert 0 < cache.stats()['slots1m'] <= slots
-    cache.large_capacity(slots)
-    with pytest.raises(RuntimeError):
-        cache.large_capacity(4 if slots == 96 else 96)
-    # Approximate the transient integer lists used for three long prompts.
+    assert 0 < cache.stats()['slots1m'] <= 96
+    # A burst can return more than four arenas even with short requests.
+    # Fill the bank, reuse it and confirm the bound without a length setting.
     for i in range(2):
         before = cache.stats()
         data = [list(range(1000, 257000)) for _ in range(6)]
         assert all(len(x) == 256000 and x[-1] == 256999 for x in data)
         del data
         after = cache.stats()
-        assert 0 < after['slots1m'] <= slots
-        if slots == 96:
-            assert after['slots1m'] > 32
-            if i:
-                assert after['reused1m'] - before['reused1m'] >= 32
+        assert 32 < after['slots1m'] <= 96
+        if i:
+            assert after['reused1m'] - before['reused1m'] >= 32
     cache.enable_large(False)
     assert cache.stats()['slots1m'] == 0
     cache.enable_large(True)
