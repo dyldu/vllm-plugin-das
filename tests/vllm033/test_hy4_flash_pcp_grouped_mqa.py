@@ -51,9 +51,13 @@ class TestAdmission(unittest.TestCase):
                      num_actual_tokens=1024, pcp=object(), write_metadata=object())
         self.q = NS(device=dev, dtype="fp8", shape=(16384, 128), is_contiguous=lambda: True)
 
-    def test_default_off(self):
+    def test_default_for_eligible_producers(self):
         with patch.dict(os.environ):
             os.environ.pop(self.g4.FLAG, None)
+            self.assertTrue(self.g4.enabled(self.config, 16, 4, 511))
+            with patch.object(self.config.kv_transfer_config, "kv_role", "kv_consumer"):
+                self.assertFalse(self.g4.enabled(self.config, 16, 4, 511))
+            os.environ[self.g4.FLAG] = "0"
             self.assertFalse(self.g4.enabled(self.config, 16, 4, 511))
             os.environ[self.g4.FLAG] = "yes"
             with self.assertRaises(ValueError):

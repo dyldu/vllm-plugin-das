@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in non-MX H16 IndexPool scoring for local PCP8 producer queries."""
+"""Automatic non-MX H16 IndexPool scoring for local PCP8 producer queries."""
 import os
 
 import torch
@@ -12,7 +12,7 @@ FLAG = "HCU_HY4_FLASH_PCP_MQA_G4"
 
 def enabled(config, heads, ratio, budget):
     """Called once at construction, after the regular PCP/EP checks."""
-    mode = os.environ.get(FLAG, "0")
+    mode = os.environ.get(FLAG, "1")
     if mode == "0":
         return False
     if mode != "1":
@@ -132,7 +132,9 @@ def grouped_logits(q, cache, weights, upper, owner, table, width):
         q, flat.view(q.dtype), flat.view(torch.float32), weights.contiguous(),
         upper.contiguous(), owner.contiguous(), table, logits, valid,
         flat.stride(0), width, table.stride(0), cache.shape[0],
-        num_warps=1, num_stages=2,
+        # One wave processes a 64x64 page. On gfx936 a single stage uses
+        # less LDS for this dot and its boundary fallback (8 vs 10.25 KiB).
+        num_warps=1, num_stages=1,
     )
     torch._assert_async(valid, "Invalid live IndexPool page ID")
     return logits
