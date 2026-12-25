@@ -25,6 +25,7 @@ def test_automatic_reuse(monkeypatch):
     monkeypatch.setattr(memory, "_arena", lambda: helper)
     assert memory.configure_worker()
     helper.enable.assert_called_once_with(True)
+    helper.enable_large.assert_called_once_with(True)
 
 
 def test_unsupported_runtime(monkeypatch):
@@ -136,6 +137,29 @@ def _exercise():
     with ThreadPoolExecutor(max_workers=8) as pool:
         assert all(pool.map(mixed, range(16)))
     assert cache.stats()['slots'] <= 8
+    # Create and release object pools in a temporary wave of allocations.
+    # Neither bank may supply a pointer to the other one.
+    assert not cache.stats()['large_enabled']
+    cache.enable_large(True)
+    before = cache.stats()
+    for trial in range(6):
+        blocks = [bytearray(395) for _ in range(28000)]
+        assert sum(x[0] for x in blocks) == 0
+        for x in blocks:
+            x[0] = trial + 1
+        del blocks, x
+        assert 0 < cache.stats()['slots1m'] <= 4
+        assert mixed(trial)
+    after = cache.stats()
+    assert after['alloc1m'] > before['alloc1m']
+    assert after['reused1m'] > before['reused1m']
+    cache.enable_large(False)
+    assert not cache.stats()['large_enabled'] and cache.stats()['slots1m'] == 0
+    assert cache.stats()['enabled']
+    cache.enable_large(True)
+    blocks = [bytearray(395) for _ in range(20000)]
+    del blocks
+    assert 0 < cache.stats()['slots1m'] <= 4
     child = os.fork()
     if child == 0:
         try:
@@ -145,6 +169,7 @@ def _exercise():
     assert os.waitpid(child, 0)[1] == 0
     cache.enable(False)
     assert not cache.stats()['enabled'] and cache.stats()['slots'] == 0
+    assert cache.stats()['slots1m'] == 0
     print(cache.stats())
 
 

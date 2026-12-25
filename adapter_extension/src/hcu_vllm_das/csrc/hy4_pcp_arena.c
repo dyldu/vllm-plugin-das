@@ -11,21 +11,38 @@
 #error "HY4 PCP arena reuse is qualified only on standard CPython 3.12"
 #endif
 
-enum { CHUNK = 32768, CAPACITY = 8 };
+// Optional second bank for 1 MiB arenas. CPython's 64-bit object pool
+// and a large data stack may request the same size through this API.
+// Pointer ownership is never transferred between size classes.
+enum { CAPACITY = 8 };
+typedef struct {
+    size_t size, capacity;
+    _Atomic(void *) slots[CAPACITY];
+    _Atomic unsigned long long requests, hits, returns, released;
+} Bank;
+static Bank small = {.size = 32768, .capacity = CAPACITY};
+static Bank large = {.size = 1048576, .capacity = 4};
 static PyObjectArenaAllocator parent;
-static _Atomic(void *) slots[CAPACITY];
-static _Atomic unsigned long long requests, hits, returns, released;
 static _Atomic int enabled;
+static _Atomic int use_large;
 static int installed;
+
+static Bank *select_bank(size_t n) {
+    if (!atomic_load(&enabled)) return NULL;
+    if (n == small.size) return &small;
+    if (n == large.size && atomic_load(&use_large)) return &large;
+    return NULL;
+}
 
 static void *acquire(void *context, size_t n) {
     (void)context;
-    if (n == CHUNK && atomic_load(&enabled)) {
-        atomic_fetch_add(&requests, 1);
-        for (size_t i = 0; i < CAPACITY; ++i) {
-            void *p = atomic_exchange(&slots[i], NULL);
+    Bank *b = select_bank(n);
+    if (b) {
+        atomic_fetch_add(&b->requests, 1);
+        for (size_t i = 0; i < b->capacity; ++i) {
+            void *p = atomic_exchange(&b->slots[i], NULL);
             if (p != NULL) {
-                atomic_fetch_add(&hits, 1);
+                atomic_fetch_add(&b->hits, 1);
                 return memset(p, 0, n);
             }
         }
@@ -33,24 +50,29 @@ static void *acquire(void *context, size_t n) {
     return parent.alloc(parent.ctx, n);
 }
 
-static void drain_one(size_t i) {
-    void *p = atomic_exchange(&slots[i], NULL);
+static void drain_one(Bank *b, size_t i) {
+    void *p = atomic_exchange(&b->slots[i], NULL);
     if (p != NULL) {
-        parent.free(parent.ctx, p, CHUNK);
-        atomic_fetch_add(&released, 1);
+        parent.free(parent.ctx, p, b->size);
+        atomic_fetch_add(&b->released, 1);
     }
+}
+
+static void drain(Bank *b) {
+    for (size_t i = 0; i < b->capacity; ++i) drain_one(b, i);
 }
 
 static void release(void *context, void *p, size_t n) {
     (void)context;
-    if (p != NULL && n == CHUNK && atomic_load(&enabled)) {
-        for (size_t i = 0; i < CAPACITY; ++i) {
+    Bank *b = select_bank(n);
+    if (p != NULL && b) {
+        for (size_t i = 0; i < b->capacity; ++i) {
             void *expected = NULL;
-            if (atomic_compare_exchange_strong(&slots[i], &expected, p)) {
-                atomic_fetch_add(&returns, 1);
-                // A concurrent disable may have drained this slot just before
-                // our return. The atomic exchange still has a single owner.
-                if (!atomic_load(&enabled)) drain_one(i);
+            if (atomic_compare_exchange_strong(&b->slots[i], &expected, p)) {
+                atomic_fetch_add(&b->returns, 1);
+                // A concurrent disable may have drained this slot while
+                // publishing the block. Atomic exchange has a single owner.
+                if (select_bank(n) != b) drain_one(b, i);
                 return;
             }
         }
@@ -64,7 +86,7 @@ static PyObject *configure(PyObject *self, PyObject *value) {
         return NULL;
     }
     if (value == Py_True && !installed) {
-        if (!atomic_is_lock_free(&slots[0]) || !atomic_is_lock_free(&requests)) {
+        if (!atomic_is_lock_free(&small.slots[0]) || !atomic_is_lock_free(&small.requests)) {
             PyErr_SetString(PyExc_RuntimeError, "lock-free atomics required");
             return NULL;
         }
@@ -78,25 +100,48 @@ static PyObject *configure(PyObject *self, PyObject *value) {
         installed = 1;
     }
     atomic_store(&enabled, value == Py_True);
-    if (value == Py_False)
-        for (size_t i = 0; i < CAPACITY; ++i) drain_one(i);
+    if (value == Py_False) {
+        drain(&small);
+        drain(&large);
+    }
     Py_RETURN_NONE;
 }
 
+static PyObject *enable_large(PyObject *self, PyObject *value) {
+    if (!PyBool_Check(value)) {
+        PyErr_SetString(PyExc_TypeError, "expected a bool");
+        return NULL;
+    }
+    atomic_store(&use_large, value == Py_True);
+    if (value == Py_False) drain(&large);
+    Py_RETURN_NONE;
+}
+
+static int stored(Bank *b) {
+    int n = 0;
+    for (size_t i = 0; i < b->capacity; ++i)
+        n += atomic_load(&b->slots[i]) != NULL;
+    return n;
+}
+
 static PyObject *stats(PyObject *self, PyObject *ignored) {
-    int stored = 0;
-    for (size_t i = 0; i < CAPACITY; ++i)
-        stored += atomic_load(&slots[i]) != NULL;
-    return Py_BuildValue("{s:i,s:K,s:K,s:K,s:K,s:i}",
+    return Py_BuildValue("{s:i,s:K,s:K,s:K,s:K,s:i,s:i,s:K,s:K,s:K,s:K,s:i}",
                          "enabled", atomic_load(&enabled),
-                         "alloc32", atomic_load(&requests),
-                         "reused", atomic_load(&hits),
-                         "returned", atomic_load(&returns),
-                         "released", atomic_load(&released),
-                         "slots", stored);
+                         "alloc32", atomic_load(&small.requests),
+                         "reused", atomic_load(&small.hits),
+                         "returned", atomic_load(&small.returns),
+                         "released", atomic_load(&small.released),
+                         "slots", stored(&small),
+                         "large_enabled", atomic_load(&use_large) && atomic_load(&enabled),
+                         "alloc1m", atomic_load(&large.requests),
+                         "reused1m", atomic_load(&large.hits),
+                         "returned1m", atomic_load(&large.returns),
+                         "released1m", atomic_load(&large.released),
+                         "slots1m", stored(&large));
 }
 
 static PyMethodDef methods[] = {
+    {"enable_large", enable_large, METH_O, "Control the separate 1 MiB bank."},
     {"enable", configure, METH_O, "Toggle bounded reuse in this interpreter process."},
     {"stats", stats, METH_NOARGS, "Read the worker's arena reuse counters."},
     {NULL, NULL, 0, NULL}
