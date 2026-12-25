@@ -19,8 +19,10 @@ class HYV4FlashModelState(DeepseekV41ModelState):
         # This hook belongs to the HY4 model worker, including workers that
         # never construct the plugin's PCP-specific runner.
         if is_hcu_platform():
+            from .pcp_heap import tune_heap
             from .pcp_host_memory import configure_worker
 
+            tune_heap()
             configure_worker()
 
     def configure_pcp(self, manager):

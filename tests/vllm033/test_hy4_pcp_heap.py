@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check worker-local glibc calls without changing the test runner."""
+
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, call
+
+import pytest
+
+from hcu_vllm_das.models.hy_v4_flash import pcp_heap as heap
+
+
+def test_worker(monkeypatch):
+    libc = Mock()
+    libc.mallopt.return_value = 1
+    monkeypatch.setattr(heap, "_glibc", lambda: libc)
+    assert heap.tune_heap()
+    assert libc.mallopt.call_args_list == [
+        call(-2, 16 * 1024**2), call(-1, 32 * 1024**2),
+    ]
+
+
+def test_missing_or_incompatible_allocator(monkeypatch):
+    monkeypatch.setattr(heap.ctypes, "CDLL", Mock(side_effect=OSError))
+    assert not heap.tune_heap()
+    monkeypatch.setattr(heap.ctypes, "CDLL", Mock(side_effect=[
+        NS(gnu_get_libc_version=True, malloc=1), NS(malloc=2),
+    ]))
+    assert not heap.tune_heap()
+
+
+def test_refused_option(monkeypatch):
+    libc = Mock()
+    libc.mallopt.return_value = 0
+    monkeypatch.setattr(heap, "_glibc", lambda: libc)
+    assert not heap.tune_heap()
+
+
+def test_real_heap_in_child():
+    if heap._glibc() is None:
+        pytest.skip("requires glibc with no malloc interposition")
+    subprocess.run([sys.executable, "-B", str(Path(__file__).resolve())],
+                   check=True, timeout=30)
+
+
+if __name__ == "__main__":
+    assert heap.tune_heap()
+    data = [bytearray(8192) for _ in range(6000)]
+    assert sum(len(buf) for buf in data) == 8192 * 6000
+    del data

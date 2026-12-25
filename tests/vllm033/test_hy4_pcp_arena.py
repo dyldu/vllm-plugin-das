@@ -51,6 +51,7 @@ def test_model_state_hook(monkeypatch, pcp, tp, ep, role, length):
              kv_transfer_config=NS(kv_role=role) if role else None,
              model_config=NS(max_model_len=length))
     configure = Mock()
+    tune = Mock()
     platform = Mock(return_value=True)
     parent = Mock()
 
@@ -65,6 +66,7 @@ def test_model_state_hook(monkeypatch, pcp, tp, ep, role, length):
         package + ".pcp_runtime": NS(check_stock_worker=Mock()),
         package + ".runtime": NS(is_hcu_platform=platform),
         package + ".pcp_host_memory": NS(configure_worker=configure),
+        package + ".pcp_heap": NS(tune_heap=tune),
     }.items():
         monkeypatch.setitem(sys.modules, key, module)
     spec = importlib.util.spec_from_file_location(
@@ -74,9 +76,11 @@ def test_model_state_hook(monkeypatch, pcp, tp, ep, role, length):
     module.HYV4FlashModelState(cfg)
     parent.assert_called_once_with(cfg)
     configure.assert_called_once_with()
+    tune.assert_called_once_with()
     platform.return_value = False
     module.HYV4FlashModelState(cfg)
     configure.assert_called_once_with()
+    tune.assert_called_once_with()
 
 
 @pytest.mark.parametrize("error", [
