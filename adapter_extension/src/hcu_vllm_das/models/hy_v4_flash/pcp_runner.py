@@ -109,6 +109,9 @@ class FlashPCPModelRunner(GPUModelRunner):
         self.model_state.configure_pcp(manager)
         if manager._write_buffers is None:
             raise RuntimeError("Flash PCP producer has no IndexPool write group")
+        from .pcp_host_memory import configure_worker
+
+        configure_worker(self.vllm_config)
         return result
 
     def gather_batch_req_state(self, scheduler_output, dummy_run):
