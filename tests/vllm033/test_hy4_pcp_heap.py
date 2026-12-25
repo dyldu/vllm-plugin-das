@@ -34,14 +34,31 @@ def test_other_roles_and_topologies(monkeypatch):
     get_libc.assert_not_called()
 
 
-def test_producer(monkeypatch):
+@pytest.mark.parametrize("length, single, pad", [
+    (None, True, 16), (61440, True, 16), (262143, True, 16),
+    (262144, False, 16), (262144, True, 256), (524288, True, 256),
+])
+def test_producer(monkeypatch, length, single, pad):
     libc = Mock()
     libc.mallopt.return_value = 1
     monkeypatch.setattr(heap, "_glibc", lambda: libc)
-    assert heap.tune_heap(_producer())
+    probe = Mock(return_value=single)
+    monkeypatch.setattr(heap, "_single_arena", probe)
+    config = _producer()
+    config.model_config.max_model_len = length
+    assert heap.tune_heap(config)
+    assert probe.call_count == int((length or 0) >= 262144)
     assert libc.mallopt.call_args_list == [
-        call(-8, 1), call(-2, 16 * 1024**2), call(-1, 32 * 1024**2),
+        call(-8, 1), call(-2, pad * 1024**2), call(-1, 2 * pad * 1024**2),
     ]
+
+
+def test_missing_heap_statistics():
+    assert not heap._single_arena(NS())
+    libc = Mock()
+    libc.open_memstream.return_value = None
+    assert not heap._single_arena(libc)
+    libc.malloc_info.assert_not_called()
 
 
 def test_missing_or_incompatible_allocator(monkeypatch):
@@ -81,6 +98,8 @@ if __name__ == "__main__":
     from concurrent.futures import ThreadPoolExecutor
     import os
 
+    second = heap._glibc()
+    assert isinstance(heap._single_arena(second), bool)
     before = dict(os.environ)
     assert heap.tune_heap(_producer())
     assert dict(os.environ) == before
