@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Process-local glibc tuning for an admitted HY4 Flash PCP8 producer."""
+"""Process-local glibc tuning for a HY4 Flash worker."""
 
 import ctypes
 import logging
 import sys
-
-from .pcp_host_memory import is_pcp8_producer
 
 _LOG = logging.getLogger(__name__)
 _MIB = 1024 * 1024
@@ -71,10 +69,8 @@ def _single_arena(libc):
             release(buffer)
 
 
-def tune_heap(config):
+def tune_heap():
     """Run at worker creation, outside the request path and the parent."""
-    if not is_pcp8_producer(config):
-        return False
     libc = _glibc()
     if libc is None:
         return False
@@ -82,13 +78,12 @@ def tune_heap(config):
     # arenas or promise to reset a previously cached arena limit.
     limited = libc.mallopt(_M_ARENA_MAX, 1) == 1
     if not limited:
-        _LOG.warning("glibc declined the PCP worker arena limit")
-    length = getattr(config.model_config, "max_model_len", 0) or 0
+        _LOG.warning("glibc declined the HY4 worker arena limit")
     # Avoid a large per-heap reserve if workers already have several heaps.
-    reserve = limited and length >= 262144 and _single_arena(libc)
+    reserve = limited and _single_arena(libc)
     pad = (256 if reserve else 16) * _MIB
     if (libc.mallopt(_M_TOP_PAD, pad) != 1
             or libc.mallopt(_M_TRIM_THRESHOLD, 2 * pad) != 1):
-        _LOG.warning("glibc did not apply all PCP worker heap settings")
+        _LOG.warning("glibc did not apply all HY4 worker heap settings")
         return False
     return True
