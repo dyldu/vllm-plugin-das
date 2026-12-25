@@ -65,6 +65,10 @@ def configure_worker(config):
 
     try:
         helper = _arena()
+        # Prefer a larger bank only for long contexts. The bound is a
+        # retention ceiling, not an up-front allocation.
+        length = getattr(config.model_config, "max_model_len", 0) or 0
+        helper.large_capacity(96 if length >= 262144 else 4)
         helper.enable(True)
         helper.enable_large(True)
     except (ImportError, OSError, RuntimeError, subprocess.SubprocessError) as exc:

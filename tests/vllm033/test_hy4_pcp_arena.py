@@ -22,17 +22,23 @@ _spec.loader.exec_module(memory)
 def _producer():
     return NS(
         kv_transfer_config=NS(kv_role="kv_producer"),
+        model_config=NS(max_model_len=262144),
         parallel_config=NS(tensor_parallel_size=1, prefill_context_parallel_size=8,
                            data_parallel_size=1, pipeline_parallel_size=1,
                            decode_context_parallel_size=1, enable_expert_parallel=True),
     )
 
 
-def test_automatic_reuse(monkeypatch):
+@pytest.mark.parametrize("length, slots", [(None, 4), (61440, 4), (262143, 4),
+                                           (262144, 96), (524288, 96)])
+def test_automatic_reuse(monkeypatch, length, slots):
     helper = Mock()
     monkeypatch.setattr(memory, "_supported", lambda: True)
     monkeypatch.setattr(memory, "_arena", lambda: helper)
-    assert memory.configure_worker(_producer())
+    config = _producer()
+    config.model_config.max_model_len = length
+    assert memory.configure_worker(config)
+    helper.large_capacity.assert_called_once_with(slots)
     helper.enable.assert_called_once_with(True)
     helper.enable_large.assert_called_once_with(True)
 
@@ -67,11 +73,12 @@ def test_unavailable_helper(monkeypatch, error):
     assert not memory.configure_worker(_producer())
 
 
-def test_reuse_and_release_in_subprocess():
+@pytest.mark.parametrize("slots", [4, 96])
+def test_reuse_and_release_in_subprocess(slots):
     if (not memory._supported() or not shutil.which("cc")
             or not (Path(sysconfig.get_path("include")) / "Python.h").is_file()):
         pytest.skip("requires Linux CPython 3.12, C compiler and Python headers")
-    subprocess.run([sys.executable, "-B", str(Path(__file__).resolve())],
+    subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), str(slots)],
                    timeout=90, check=True)
 
 
@@ -92,6 +99,17 @@ def _exercise():
     small = frames(2150)
     large = frames(4200)
     assert not cache.stats()['enabled']
+    assert cache.stats()['capacity1m'] == 4
+    for bad in (0, -1, 97, True, 4., '96', None):
+        try:
+            cache.large_capacity(bad)
+        except (TypeError, ValueError):
+            pass
+        else:
+            raise AssertionError(bad)
+    slots = int(sys.argv[1])
+    cache.large_capacity(slots)
+    assert cache.stats()['capacity1m'] == slots and cache.stats()['slots1m'] == 0
     for enabled in (False, True, False, True):
         cache.enable(enabled)
         before = cache.stats()
@@ -125,7 +143,7 @@ def _exercise():
         for x in blocks:
             x[0] = trial + 1
         del blocks, x
-        assert 0 < cache.stats()['slots1m'] <= 4
+        assert 0 < cache.stats()['slots1m'] <= slots
         assert mixed(trial)
     after = cache.stats()
     assert after['alloc1m'] > before['alloc1m']
@@ -136,7 +154,25 @@ def _exercise():
     cache.enable_large(True)
     blocks = [bytearray(395) for _ in range(20000)]
     del blocks
-    assert 0 < cache.stats()['slots1m'] <= 4
+    assert 0 < cache.stats()['slots1m'] <= slots
+    cache.large_capacity(slots)
+    with pytest.raises(RuntimeError):
+        cache.large_capacity(4 if slots == 96 else 96)
+    # Approximate the transient integer lists used for three long prompts.
+    for i in range(2):
+        before = cache.stats()
+        data = [list(range(1000, 257000)) for _ in range(6)]
+        assert all(len(x) == 256000 and x[-1] == 256999 for x in data)
+        del data
+        after = cache.stats()
+        assert 0 < after['slots1m'] <= slots
+        if slots == 96:
+            assert after['slots1m'] > 32
+            if i:
+                assert after['reused1m'] - before['reused1m'] >= 32
+    cache.enable_large(False)
+    assert cache.stats()['slots1m'] == 0
+    cache.enable_large(True)
     child = os.fork()
     if child == 0:
         try:
